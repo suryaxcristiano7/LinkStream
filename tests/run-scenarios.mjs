@@ -13,6 +13,10 @@ if (!fs.existsSync(path.join(root, 'tests/media/test-deflate-dd.mkv.zip'))) {
   const { execFileSync } = await import('node:child_process');
   execFileSync('python3', ['tests/gen-zip-fixtures.py'], { cwd: root, stdio: 'inherit' });
 }
+if (!fs.existsSync(path.join(root, 'tests/media/test-seek.mkv'))) {
+  const { execFileSync } = await import('node:child_process');
+  execFileSync('python3', ['tests/gen-seek-fixture.py'], { cwd: root, stdio: 'inherit' });
+}
 if (!fs.existsSync(path.join(root, 'tests/media/test-growing.mkv.zip'))) {
   const { execFileSync } = await import('node:child_process');
   execFileSync('python3', ['tests/gen-growing-fixture.py'], { cwd: root, stdio: 'inherit' });
@@ -32,7 +36,7 @@ const scenarios = [
   { name: 'zip-stored', eval: 'ls-eval-zip-stored.js', expect: (s, r) => s.percent === '100.0%' && s.videoTime > 1 && /zip-stored|stored: parallel/.test(r.logTail) },
   { name: 'zip-deflate', eval: 'ls-eval-zip-deflate.js', expect: (s, r) => s.percent === '100.0%' && s.videoTime > 1 && /zip-inflate|deflate/.test(r.logTail) },
   { name: 'v102-tracks', eval: 'ls-eval-v102-tracks.js', expect: (s, r) =>
-      s.version === 'v1.0.3' && s.percent === '100.0%' && s.videoTime > 2 && !s.diagnosis &&
+      s.version === 'v1.0.4' && s.percent === '100.0%' && s.videoTime > 2 && !s.diagnosis &&
       /zip-guard/.test(r.logTail) && /range-not-exposed|Content-Range total not readable/.test(r.logTail) &&
       /Audio \(2\)/.test(s.audioBtn) && !s.audioBtnDisabled &&
       /eac3/i.test(s.audioMenu) && /hin|hindi/i.test(s.audioMenu) &&
@@ -41,7 +45,7 @@ const scenarios = [
   // v1.0.3: throttled deflate-zip (cues-at-end MKV) must reach first frame
   // + track menus while inflated <25% (v1.0.2 stalled on tail Cues read).
   { name: 'v103-growing', eval: 'ls-eval-v103-growing.js', expect: (s, r) =>
-      s.version === 'v1.0.3' && !s.diagnosis &&
+      s.version === 'v1.0.4' && !s.diagnosis &&
       s.logFirstFrameInflated != null && s.logFirstFrameInflated < 25 &&
       s.logTracksInflated != null && s.logTracksInflated < 25 &&
       /Audio \(2\)/.test(s.firstFrameAudioBtn || '') &&
@@ -50,6 +54,23 @@ const scenarios = [
       /ass/i.test(s.subsMenu) && /srt|subrip|utf8/i.test(s.subsMenu) &&
       /zero-filled/.test(r.logTail) &&
       /milestone first-frame/.test(r.logTail) },
+  // v1.0.4: direct-file seek-ahead — target chunks fetched first, middle
+  // skipped, playback at target before download completes.
+  { name: 'v104-seek-direct', eval: 'ls-eval-v104-seek-direct.js', expect: (s, r) =>
+      s.version === 'v1.0.4' && !s.diagnosis && s.hasSeekPriorityLog && !s.hasError4Diag &&
+      s.videoTime > 65 && s.videoTimeAfter > s.videoTime &&
+      s.targetChunkRequested && s.middleBeforeTarget === 0 &&
+      parseFloat(s.percentAtTargetPlay) < 100 },
+  // v1.0.4: deflate seek beyond frontier queues (no error 4), seek-back
+  // cancels, re-queue auto-jumps when inflation reaches the target.
+  { name: 'v104-seek-deflate', eval: 'ls-eval-v104-seek-deflate.js', expect: (s, r) =>
+      s.version === 'v1.0.4' && !s.diagnosis && !s.queuedDiagnosis && !s.hasError4Diag &&
+      /Seeking to 0:40/.test(s.queuedStatus || '') &&
+      s.hasQueuedLog && s.hasCancelLog && s.hasDoneLog &&
+      s.videoTime > 35 && s.videoTimeAfter > s.videoTime },
+  { name: 'v104-seek-queue', eval: 'ls-eval-v104-seek-queue-shot.js', expect: (s, r) =>
+      s.version === 'v1.0.4' && !s.diagnosis &&
+      /Seeking to 0:40 — inflating/.test(s.stageStatus || '') && !s.paused },
 ];
 
 let failures = 0;

@@ -238,8 +238,22 @@ export class WasmPlayer {
     this._jassub = null;
     this._jassubCanvas = null;
     this._lastTimeEmit = 0;
+    this._seekSeq = 0;            // latest-wins seek serialization (v1.0.4)
+    this._pendingSeek = null;     // coalesced seek waiting to execute
+    this._seekTimer = null;
+    this._seekQueue = null;       // deflate seek beyond frontier {target, wasPaused, timer}
+    this._seekTransitionUntil = 0; // suppress video error 4 while remux restarts
     this._onVideoError = () => {
       const code = this.video?.error?.code;
+      // MSE remux restart at an unbuffered seek target replaces the
+      // MediaSource; Chrome can fire a transient error 4 against the old/
+      // empty source during that swap (Surya's v1.0.3 seek log). That is a
+      // transition artefact, not a playback failure — log it as a warning
+      // and let the seek transaction's own success/recovery decide.
+      if (code === 4 && Date.now() < this._seekTransitionUntil) {
+        this.log('[player] video error code=4 during seek transition — suppressed (remux restart in progress, recovery armed)');
+        return;
+      }
       this._diag('decode', this.mode ?? 'direct', this.tracks.video[0]?.codec ?? null,
         new Error(`video element error code=${code}`),
         'MEDIA_ERR: 1=aborted 2=network 3=decode 4=src-not-supported');
@@ -488,10 +502,10 @@ export class WasmPlayer {
     return Number(total);
   }
 
-  async _readRange(start, end) {
+  async _readRange(start, end, opts) {
     const { engine, url } = this._loadArgs;
     if (engine?.read) {
-      const data = await engine.read(start, end);
+      const data = await engine.read(start, end, opts);
       return data instanceof Uint8Array ? data : new Uint8Array(data);
     }
     const res = await fetch(this._proxyUrl(url), { headers: { Range: `bytes=${start}-${end - 1}` } });
@@ -908,12 +922,15 @@ export class WasmPlayer {
     })();
 
     // First-frame gate: metadata + some buffered data, or fail to ladder.
+    // Seek restarts may legitimately wait on urgent chunk fetches, so the
+    // gate is generous; a superseded seek rejects quietly as 'superseded'.
     await new Promise((resolve, reject) => {
       const deadline = setTimeout(() => {
         cleanup();
-        reject(new Error(`MSE first frame timeout (20s) buffered=${this._bufferedRanges()} conversion=${conversion.state}`));
-      }, 20000);
+        reject(new Error(`MSE first frame timeout (45s) buffered=${this._bufferedRanges()} conversion=${conversion.state}`));
+      }, 45000);
       const check = () => {
+        if (gen !== this._gen) { cleanup(); reject(new Error('superseded')); return; }
         if (state.error) { cleanup(); reject(state.error); return; }
         if (this.video.readyState >= 2 && sb.buffered.length) { cleanup(); resolve(); }
       };
@@ -1232,6 +1249,8 @@ export class WasmPlayer {
     }
     const parser = new SubtitleParser();
     const fonts = [];
+    let ended = false;
+    parser.on('end', () => { ended = true; });
     parser.on('tracks', (tracks) => {
       for (const t of tracks) {
         const id = `mkv-${t.number}`;
@@ -1249,7 +1268,7 @@ export class WasmPlayer {
       }
       this.log(`[player] embedded subtitle tracks: ${JSON.stringify(tracks.map((t) => ({ n: t.number, type: t.type, lang: t.language })))}`);
       this.onState({ type: 'tracks', tracks: this.tracks });
-      if (!tracks.length) parser.end?.();
+      if (!tracks.length) { ended = true; parser.end?.(); }
     });
     parser.on('subtitle', (sub, trackNumber) => {
       const entry = this._subs.get(`mkv-${trackNumber}`);
@@ -1280,10 +1299,10 @@ export class WasmPlayer {
     // Growing file: small reads so subtitle tracks/cues surface from the
     // inflated prefix instead of waiting for 4 MiB blocks.
     const CHUNK = this._growing ? 512 * 1024 : 4 * 1024 * 1024;
-    let ended = false;
-    parser.on('end', () => { ended = true; });
     for (let pos = 0; pos < size && gen === this._loadGen && !ended; pos += CHUNK) {
-      const data = await this._readRange(pos, Math.min(size, pos + CHUNK));
+      // urgent:false — background subtitle scan must not steal chunk
+      // concurrency from seek/playhead downloads (v1.0.4).
+      const data = await this._readRange(pos, Math.min(size, pos + CHUNK), { urgent: false });
       if (gen !== this._loadGen) return;
       await new Promise((resolve) => parser.write(data, resolve));
     }
@@ -1478,6 +1497,12 @@ export class WasmPlayer {
     }
     try { await this.video?.play(); }
     catch (err) {
+      // Interrupted by a seek remux restart / pause: transition artefact,
+      // not a failure (v1.0.3 log spam). Log once as warning, don't throw.
+      if (err?.name === 'AbortError') {
+        this.log(`[player] play() interrupted (${err.message}) — seek/pause transition, not an error`);
+        return;
+      }
       this._paused = true;
       this._diag('decode', `${this.mode}-play`, this.tracks.video[0]?.codec ?? null, err,
         'play() rejected (autoplay policy or no playable source)');
@@ -1496,25 +1521,144 @@ export class WasmPlayer {
     this.video?.pause();
   }
 
+  /** Media-time estimate of the inflated frontier (growing engines). */
+  _frontierTime() {
+    if (!Number.isFinite(this.duration) || this.duration <= 0) return Infinity;
+    return this.duration * ((this._inflatedPct() ?? 100) / 100);
+  }
+
+  _seekQueueEta(target) {
+    const engine = this._loadArgs?.engine;
+    if (!engine?.size || !Number.isFinite(this.duration) || this.duration <= 0) return null;
+    const targetByte = (target / this.duration) * engine.size;
+    const remaining = Math.max(0, targetByte - (engine.availableBytes ?? 0));
+    const speed = engine.progress?.speedBps || 0;
+    return speed > 0 ? remaining / speed : null;
+  }
+
+  _emitSeekQueued() {
+    const q = this._seekQueue;
+    if (!q) return;
+    this.onState({
+      type: 'seek-queued', target: q.target,
+      inflatedPercent: this._inflatedPct(),
+      frontierTime: this._frontierTime(),
+      etaSeconds: this._seekQueueEta(q.target),
+    });
+  }
+
+  _cancelSeekQueue(reason) {
+    const q = this._seekQueue;
+    if (!q) return;
+    clearInterval(q.timer);
+    this._seekQueue = null;
+    this.log(`[player] queued seek to ${q.target.toFixed(0)}s cancelled (${reason})`);
+    this.onState({ type: 'seek-queue-cancelled', target: q.target, reason });
+    this.onState({ type: 'buffering', buffering: false, reason: 'seek-queue-cancelled' });
+  }
+
+  /**
+   * Deflate seek beyond the inflated frontier (v1.0.4): random access into
+   * a deflate stream is mathematically impossible client-side, so the seek
+   * is QUEUED — current playback keeps running, UI shows target/inflated%/
+   * ETA, and playback jumps to the target the moment inflation reaches
+   * it. Never tears down the player, never error 4. A new seek replaces
+   * the queued target; seeking back inside the frontier cancels it.
+   */
+  _queueSeek(t, wasPaused) {
+    if (this._seekQueue) clearInterval(this._seekQueue.timer);
+    const q = { target: t, wasPaused, timer: null };
+    this._seekQueue = q;
+    const pct = (this._inflatedPct() ?? 0).toFixed(1);
+    const eta = this._seekQueueEta(t);
+    this.log(`[player] seek to ${t.toFixed(0)}s queued: beyond inflated frontier (~${this._frontierTime().toFixed(0)}s, ${pct}% inflated${eta != null ? `, ETA ~${eta.toFixed(0)}s at current inflate speed` : ''}) — deflate cannot jump ahead; current playback continues, will jump when inflation reaches the target`);
+    this.onState({ type: 'buffering', buffering: true, reason: 'seek-beyond-inflated' });
+    this._emitSeekQueued();
+    q.timer = setInterval(() => {
+      if (this._seekQueue !== q) return;
+      this._emitSeekQueued();
+      const engine = this._loadArgs?.engine;
+      const reached = engine?.complete || this._frontierTime() >= q.target + 3;
+      if (!reached) return;
+      clearInterval(q.timer);
+      this._seekQueue = null;
+      this.log(`[player] inflation reached queued seek target ${q.target.toFixed(0)}s (inflated ${(this._inflatedPct() ?? 0).toFixed(1)}%) — jumping now`);
+      this.onState({ type: 'seek-queue-done', target: q.target });
+      this.onState({ type: 'buffering', buffering: false, reason: 'seek-queue-done' });
+      this._requestSeek(q.target, q.wasPaused).catch((err) => {
+        if (err?.message !== 'superseded') {
+          this._diag('decode', 'seek-queue', this.tracks.video[0]?.codec ?? null, err, `queued seek to ${q.target} failed`);
+        }
+      });
+    }, 400);
+  }
+
+  /**
+   * Public seek. Latest-wins + coalescing: rapid seeks (Surya dragged
+   * through 203s → 4052s → 1979s → 4231s → 608s) collapse to the final
+   * target instead of stacking remux restarts that error against each
+   * other. Resolves {queued:true} for deflate beyond-frontier seeks.
+   */
   async seek(seconds) {
     const t = clamp(Number(seconds) || 0, 0, Number.isFinite(this.duration) ? this.duration : Infinity);
     this.log(`[player] seek -> ${t.toFixed(2)} (mode=${this.mode})`);
-    if (this._growing && Number.isFinite(this.duration) && this.duration > 0) {
-      const inflatedTime = this.duration * ((this._inflatedPct() ?? 0) / 100);
-      if (t > inflatedTime) {
-        this.log(`[player] seek target ${t.toFixed(0)}s is beyond inflated portion (~${inflatedTime.toFixed(0)}s, ${(this._inflatedPct() ?? 0).toFixed(1)}%) — buffering until sequential inflation reaches it`);
-        this.onState({ type: 'buffering', buffering: true, reason: 'seek-beyond-inflated' });
-      }
-    }
     const wasPaused = this.paused;
+    // Growing sequential engine (deflate zip / single-stream): beyond the
+    // frontier there are no bytes to fetch at the target — queue honestly.
+    if (this._growing && (this.mode === 'mse-remux' || this.mode === 'webcodecs')) {
+      if (t > this._frontierTime() + 1) {
+        this._queueSeek(t, wasPaused);
+        return { queued: true, target: t };
+      }
+      if (this._seekQueue) this._cancelSeekQueue('seek back inside inflated portion');
+    }
+    return this._requestSeek(t, wasPaused);
+  }
+
+  _requestSeek(t, wasPaused) {
+    const seq = ++this._seekSeq;
+    if (this._pendingSeek) this._pendingSeek.resolve({ superseded: true });
+    return new Promise((resolve, reject) => {
+      this._pendingSeek = { t, wasPaused, seq, resolve, reject };
+      clearTimeout(this._seekTimer);
+      // Small coalescing window so a seek drag executes once, at the end.
+      this._seekTimer = setTimeout(() => {
+        const pending = this._pendingSeek;
+        if (!pending || pending.seq !== seq) return;
+        this._pendingSeek = null;
+        this._executeSeek(pending.t, pending.wasPaused, pending.seq)
+          .then(() => pending.resolve({ seeked: pending.t }))
+          .catch((err) => {
+            if (err?.message === 'superseded') pending.resolve({ superseded: true });
+            else pending.reject(err);
+          });
+      }, 120);
+    });
+  }
+
+  async _executeSeek(t, wasPaused, seq) {
+    const stale = () => seq !== this._seekSeq;
+    const engine = this._loadArgs?.engine;
+    // Direct/stored: fetch the seek part NOW — urgent chunks, middle
+    // skipped, fill forward from here (chunk-engine seekToByte).
+    if (engine?.seekToByte && Number.isFinite(this.duration) && this.duration > 0 && engine.size) {
+      engine.seekToByte(Math.floor((t / this.duration) * engine.size));
+    }
     if (this.mode === 'webcodecs') {
+      const prevTime = this.currentTime;
       const gen = ++this._gen;
       this._teardownWebcodecs();
       try { await this._webcodecsStart(t, gen); }
       catch (err) {
-        this._diag('webcodecs', 'seek', this.tracks.video[0]?.codec ?? null, err, `seek to ${t} failed`);
-        throw err;
+        if (stale() || err?.message === 'superseded') return;
+        this._diag('webcodecs', 'seek', this.tracks.video[0]?.codec ?? null, err,
+          `seek to ${t} failed; recovering at ${prevTime.toFixed(1)}s`);
+        const gen2 = ++this._gen;
+        await this._webcodecsStart(prevTime, gen2).catch(() => {});
+        if (!wasPaused) await this.play().catch(() => {});
+        return;
       }
+      if (stale()) return;
       if (!wasPaused) await this.play();
       return;
     }
@@ -1526,11 +1670,35 @@ export class WasmPlayer {
         if (local >= b.start(i) && local <= b.end(i)) buffered = true;
       }
       if (buffered) { this.video.currentTime = local; return; }
-      this.log('[player] MSE seek outside buffered range; restarting remux at target');
-      const gen = ++this._gen;
-      this._teardownMse();
-      await this._buildInput(); await this._probeTracks();
-      await this._mseStart(t, gen);
+      const prevTime = this.currentTime;
+      this.log(`[player] MSE seek outside buffered range; restarting remux at ${t.toFixed(1)}s (urgent chunks fetching, recovery armed at ${prevTime.toFixed(1)}s)`);
+      this._seekTransitionUntil = Date.now() + 60000;
+      try {
+        const gen = ++this._gen;
+        this._teardownMse();
+        await this._buildInput(); await this._probeTracks();
+        if (stale()) return;
+        await this._mseStart(t, gen);
+      } catch (err) {
+        if (stale() || err?.message === 'superseded') return;
+        // Never leave a dead player on a failed seek: rebuild at the
+        // previous position (its chunks are already in storage).
+        this.log(`[player] seek to ${t.toFixed(1)}s failed (${err.message}) — recovering playback at ${prevTime.toFixed(1)}s`);
+        this.onState({ type: 'seek-recovered', target: t, recoveredAt: prevTime, error: err.message });
+        try {
+          const gen2 = ++this._gen;
+          this._teardownMse();
+          await this._buildInput(); await this._probeTracks();
+          await this._mseStart(prevTime, gen2);
+        } catch (err2) {
+          this._diag('mse', 'seek-recovery', this.tracks.video[0]?.codec ?? null, err2,
+            `seek to ${t} and recovery at ${prevTime} both failed`);
+          throw err2;
+        }
+      } finally {
+        this._seekTransitionUntil = Date.now() + 1000;
+      }
+      if (stale()) return;
       if (!wasPaused) await this.play();
       return;
     }
@@ -1608,6 +1776,10 @@ export class WasmPlayer {
 
   _teardownSession() {
     this._gen++;
+    this._seekSeq++;
+    clearTimeout(this._seekTimer);
+    if (this._pendingSeek) { this._pendingSeek.resolve({ superseded: true }); this._pendingSeek = null; }
+    if (this._seekQueue) { clearInterval(this._seekQueue.timer); this._seekQueue = null; }
     this._hls?.destroy?.();
     this._hls = null;
     this._teardownMse();

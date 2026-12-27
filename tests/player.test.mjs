@@ -54,3 +54,52 @@ test('growingReadDecision: metadata zeros, media waits, inflated real', () => {
   assert.equal(growingReadDecision({ ...base, start: 0, end: 1024 }), 'real');
   assert.equal(growingReadDecision({ ...base, complete: true, start: 2_739_000_000, end: 2_739_000_016 }), 'real');
 });
+
+test('deflate seek beyond frontier queues, replaces, cancels, auto-jumps (v1.0.4)', async () => {
+  const states = [];
+  const video = { style: {}, paused: false, error: null, addEventListener() {}, removeEventListener() {} };
+  const p = new WasmPlayer({ video, log: () => {}, onState: (s) => states.push(s) });
+  let pct = 20;
+  p.mode = 'mse-remux';
+  p._growing = true;
+  p.duration = 100;
+  p._loadArgs = { engine: { size: 1000, get availablePercent() { return pct; }, availableBytes: 200, progress: { speedBps: 100 } } };
+  const jumps = [];
+  p._requestSeek = async (t) => { jumps.push(t); return { seeked: t }; };
+
+  // Beyond frontier (20s): queued, no teardown, state emitted with ETA.
+  const r1 = await p.seek(80);
+  assert.equal(r1.queued, true);
+  assert.ok(states.some((s) => s.type === 'seek-queued' && s.target === 80 && s.etaSeconds > 0));
+  // New seek replaces queued target.
+  await p.seek(90);
+  assert.equal(p._seekQueue.target, 90);
+  // Frontier reaches target -> auto-jump executes the queued seek.
+  pct = 95;
+  await new Promise((r) => setTimeout(r, 600));
+  assert.deepEqual(jumps, [90]);
+  assert.ok(states.some((s) => s.type === 'seek-queue-done' && s.target === 90));
+  assert.equal(p._seekQueue, null);
+  // Queue again, then seek back inside frontier cancels and executes.
+  pct = 20;
+  await p.seek(70);
+  assert.equal(p._seekQueue.target, 70);
+  await p.seek(10);
+  assert.equal(p._seekQueue, null);
+  assert.ok(states.some((s) => s.type === 'seek-queue-cancelled'));
+  assert.deepEqual(jumps, [90, 10]);
+  p.destroy();
+});
+
+test('video error 4 suppressed during seek transition only', () => {
+  const states = [];
+  const video = { style: {}, paused: false, error: { code: 4 }, addEventListener() {}, removeEventListener() {} };
+  const p = new WasmPlayer({ video, log: () => {}, onState: (s) => states.push(s) });
+  p._seekTransitionUntil = Date.now() + 5000;
+  p._onVideoError();
+  assert.equal(states.filter((s) => s.type === 'error').length, 0);
+  p._seekTransitionUntil = 0;
+  p._onVideoError();
+  assert.equal(states.filter((s) => s.type === 'error').length, 1);
+  p.destroy();
+});

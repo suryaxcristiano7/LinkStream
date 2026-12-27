@@ -60,14 +60,18 @@ export function mergeRanges(bitmap, chunkSize, size) {
 /**
  * Pick the next chunk to fetch, or -1 when nothing is schedulable.
  * Priority: urgent (read() waiters / explicit seek) first, then the playhead
- * window (next `windowSize` chunks from the playhead chunk), then sequential
- * fill from chunk 0. Already-downloaded and in-flight chunks are skipped, so
- * a seek's urgent chunks jump ahead of any queued sequential work.
+ * window (next `windowSize` chunks from the playhead chunk), then fill
+ * FORWARD from the playhead to end-of-file, and only then wrap around to
+ * fill the skipped middle (v1.0.4 seek logic: skip ahead → that part
+ * downloads and plays, the middle does NOT download before it; the fill
+ * eventually wraps so the file still completes to 100%).
+ * Already-downloaded and in-flight chunks are skipped, so a seek's urgent
+ * chunks jump ahead of any queued sequential work.
  *
  * state: {bitmap, inFlight:Set|Array, urgent:Set|Array, playheadChunk, windowSize}
  */
 export function pickNextChunk(state) {
-  const { bitmap, playheadChunk = 0, windowSize = 8 } = state;
+  const { bitmap, playheadChunk = 0, windowSize = 8, fillHold = false } = state;
   const inFlight = state.inFlight instanceof Set ? state.inFlight : new Set(state.inFlight || []);
   const urgent = state.urgent instanceof Set ? state.urgent : new Set(state.urgent || []);
   const free = (i) => i >= 0 && i < bitmap.length && !bitmap[i] && !inFlight.has(i);
@@ -75,7 +79,15 @@ export function pickNextChunk(state) {
   for (const i of [...urgent].sort((a, b) => a - b)) if (free(i)) return i;
   const from = Math.max(0, Math.min(playheadChunk, Math.max(0, bitmap.length - 1)));
   for (let i = from; i < Math.min(bitmap.length, from + windowSize); i++) if (free(i)) return i;
-  for (let i = 0; i < bitmap.length; i++) if (free(i)) return i;
+  // Seek hold (v1.0.4): while urgent seek/demux chunks are pending,
+  // sequential fill is paused — every slot serves the seek target.
+  if (fillHold && urgent.size) return -1;
+  // Fill forward from the seek/playhead point first — the skipped middle
+  // must not download before the part the user jumped to (v1.0.4).
+  for (let i = from; i < bitmap.length; i++) if (free(i)) return i;
+  // Wrap: only once everything from the playhead to EOF is present do we
+  // backfill the middle, so the file still completes to 100%.
+  for (let i = 0; i < from; i++) if (free(i)) return i;
   return -1;
 }
 
@@ -216,21 +228,72 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // ---------------------------------------------------------------------------
 
 class OpfsStore {
-  constructor(name) { this.kind = 'opfs'; this.name = name; this._writeQueue = Promise.resolve(); }
+  constructor(name, log) {
+    this.kind = 'opfs'; this.name = name; this.log = log;
+    this._writeQueue = Promise.resolve();
+    this._worker = null; this._rpcId = 0; this._rpcPending = new Map();
+    this.syncWrites = false; // true once the sync-access worker proves out
+  }
   async init() {
     this.dir = await navigator.storage.getDirectory();
     this.handle = await this.dir.getFileHandle(this.name, { create: true });
+    // v1.0.4 throughput fix: main-thread createWritable({keepExistingData})
+    // copies the whole existing file into a swap file on EVERY chunk
+    // write — throughput decays O(file size) (Surya R2 test: 0.48 ->
+    // 0.04 MB/s). Sync access handles in a dedicated worker write in
+    // place at an offset, no copy. Fall back to the legacy path (labelled
+    // in log) only if the worker/sync-handle probe fails.
+    try {
+      if (typeof Worker === 'undefined') throw new Error('Worker undefined');
+      this._worker = new Worker(new URL('./opfs-worker.js', import.meta.url), { type: 'module' });
+      this._worker.onmessage = (ev) => {
+        const { id, ok, bytes, error, ms } = ev.data || {};
+        const pending = this._rpcPending.get(id);
+        if (!pending) return;
+        this._rpcPending.delete(id);
+        if (ok) pending.resolve({ bytes, ms });
+        else pending.reject(new Error(error || 'opfs worker error'));
+      };
+      this._worker.onerror = (e) => {
+        for (const p of this._rpcPending.values()) p.reject(new Error(`opfs worker error: ${e.message || 'unknown'}`));
+        this._rpcPending.clear();
+      };
+      await this._rpc({ op: 'ping' }, 5000);
+      this.syncWrites = true;
+      emitLog(this.log, { stage: 'chunk', technique: 'storage', status: 'ok', detail: 'OPFS sync-access worker writes (in-place, no swap-file copy — throughput must not decay as file grows)' });
+    } catch (err) {
+      this.syncWrites = false;
+      try { this._worker?.terminate(); } catch { /* ignore */ }
+      this._worker = null;
+      emitLog(this.log, { stage: 'chunk', technique: 'storage', status: 'warn', detail: `OPFS sync-access worker unavailable (${err.message}) — legacy swap-file writes, throughput may decay on large files` });
+    }
     return this;
+  }
+  _rpc(msg, timeoutMs = 30000, transfer = []) {
+    return new Promise((resolve, reject) => {
+      const id = ++this._rpcId;
+      const timer = setTimeout(() => {
+        this._rpcPending.delete(id);
+        reject(new Error(`opfs worker ${msg.op} timeout (${timeoutMs}ms)`));
+      }, timeoutMs);
+      this._rpcPending.set(id, {
+        resolve: (v) => { clearTimeout(timer); resolve(v); },
+        reject: (e) => { clearTimeout(timer); reject(e); },
+      });
+      this._worker.postMessage({ id, name: this.name, ...msg }, transfer);
+    });
   }
   async existingSize() {
     try { return (await this.handle.getFile()).size; } catch { return 0; }
   }
-  // OPFS writables are transactional (swap file, visible only after close),
-  // so each chunk is written with its own open→seek→write→close cycle,
-  // serialized through a queue. That is what lets the service worker and
-  // read() see chunks as soon as they land.
   writeChunk(_index, start, bytes) {
     const job = async () => {
+      if (this.syncWrites && this._worker) {
+        // Transfer a copy; caller may reuse its buffer.
+        const copy = bytes.slice();
+        await this._rpc({ op: 'write', start, bytes: copy }, 60000, [copy.buffer]);
+        return;
+      }
       const writable = await this.handle.createWritable({ keepExistingData: true });
       try {
         await writable.seek(start);
@@ -243,15 +306,32 @@ class OpfsStore {
     return this._writeQueue;
   }
   async readRange(start, end) {
+    if (this.syncWrites && this._worker) {
+      // Serialized with writes through the same queue: a read never races
+      // a sync handle held by an in-flight write.
+      const job = async () => {
+        const { bytes } = await this._rpc({ op: 'read', start, end }, 60000);
+        const out = new Uint8Array(end - start);
+        if (bytes?.length) out.set(bytes.subarray(0, out.length));
+        return out;
+      };
+      const result = this._writeQueue.then(job, job);
+      this._writeQueue = result.catch(() => {});
+      return result;
+    }
     const file = await this.handle.getFile();
     return new Uint8Array(await file.slice(start, end).arrayBuffer());
   }
   async blob(size, contentType) {
+    await this._writeQueue.catch(() => {});
     const file = await this.handle.getFile();
     return file.slice(0, size, contentType || file.type || 'application/octet-stream');
   }
   async clear() {
     await this._writeQueue.catch(() => {});
+    if (this.syncWrites && this._worker) {
+      try { await this._rpc({ op: 'clear' }, 10000); return; } catch { /* fall through */ }
+    }
     try { await this.dir.removeEntry(this.name); } catch { /* already gone */ }
   }
 }
@@ -489,7 +569,7 @@ export class ChunkEngine {
     this._storeReady = (async () => {
       let store = null;
       if (typeof navigator !== 'undefined' && navigator.storage?.getDirectory) {
-        try { store = await new OpfsStore(this.opfsName).init(); } catch { store = null; }
+        try { store = await new OpfsStore(this.opfsName, this.log).init(); } catch { store = null; }
       }
       if (!store && typeof indexedDB !== 'undefined') {
         try { store = await new IdbStore(this.hash).init(); } catch { store = null; }
@@ -596,6 +676,21 @@ export class ChunkEngine {
 
   downloadedRanges() { return mergeRanges(this.bitmap, this.chunkSize, this.size); }
 
+  /** Windowed throughput for sequential engines (inflate/single-stream):
+   *  accumulate bytes, recompute EMA at most every 500 ms. Per-read bps
+   *  is burst noise and produced ETA ~0s in the seek queue. */
+  _noteSequentialBytes(n) {
+    const now = Date.now();
+    this._seqBytes = (this._seqBytes || 0) + n;
+    if (!this._seqWindowAt) { this._seqWindowAt = now; return; }
+    const dt = (now - this._seqWindowAt) / 1000;
+    if (dt < 0.5) return;
+    const bps = this._seqBytes / dt;
+    this._speedEma = this._speedEma === 0 ? bps : this._speedEma * 0.6 + bps * 0.4;
+    this._seqBytes = 0;
+    this._seqWindowAt = now;
+  }
+
   _emitProgress(force = false) {
     if (typeof this.onProgress !== 'function') return;
     const now = Date.now();
@@ -670,10 +765,53 @@ export class ChunkEngine {
   }
 
   /**
+   * Explicit user seek to byte `n` (v1.0.4 — Surya's logic: "if user skips
+   * to a part that's not downloaded yet, directly start fetching that part
+   * chunks and play instantly; the middle chunks don't download, next ones
+   * download"). Direct/stored files: the seek chunk + lookahead become
+   * urgent, stale urgent marks from earlier positions are dropped,
+   * in-flight chunks outside the seek neighbourhood are aborted so
+   * concurrency slots free up immediately, and fill continues forward
+   * from the seek point (pickNextChunk wraps to the middle only after
+   * EOF). Sequential (deflate/single-stream) engines cannot jump — this
+   * degrades to prioritizeByte's honest buffering notice.
+   */
+  seekToByte(n) {
+    if (!Number.isFinite(n)) return -1;
+    if (!this.acceptRanges) { this.prioritizeByte(n); return -1; }
+    const idx = Math.max(0, Math.min(this.totalChunks - 1, Math.floor(n / this.chunkSize)));
+    const keepFrom = Math.max(0, idx - 1);
+    const keepTo = Math.min(this.totalChunks, idx + this.windowSize + 4);
+    // Drop stale urgent marks (previous seek/read positions) — latest seek wins.
+    for (const i of [...this.urgent]) {
+      if (i < keepFrom || i >= keepTo) this.urgent.delete(i);
+    }
+    // Abort in-flight middle chunks so seek chunks start NOW, not after
+    // the current batch drains.
+    let aborted = 0;
+    for (const [i, controller] of this.controllers) {
+      if (i < keepFrom || i >= keepTo) {
+        try { controller.abort(); aborted++; } catch { /* ignore */ }
+      }
+    }
+    for (let i = idx; i < Math.min(this.totalChunks, idx + 4); i++) {
+      if (!this.bitmap[i]) this.urgent.add(i);
+    }
+    this.playheadChunk = idx;
+    this._fillHold = true; // sequential fill paused until urgent seek chunks land
+    emitLog(this.log, {
+      stage: 'chunk', technique: 'seek-priority', host: hostOf(this.url), status: 'info',
+      detail: `seek to byte ${Math.floor(n)} (chunk ${idx}/${this.totalChunks}): seek chunks urgent, ${aborted} in-flight middle chunk(s) aborted, fill continues forward from seek point (middle backfills after EOF)`,
+    });
+    if (this.started && !this.paused) this._pump();
+    return idx;
+  }
+
+  /**
    * Read [start, end) — prioritizes the covering chunks as urgent, waits for
    * them, and assembles the bytes from storage. Rejects on terminal error.
    */
-  async read(start, end) {
+  async read(start, end, { urgent = true } = {}) {
     start = Math.max(0, Math.floor(start));
     end = Math.min(this.size, Math.ceil(end));
     if (end <= start) return new Uint8Array(0);
@@ -684,7 +822,9 @@ export class ChunkEngine {
     const frontierCovers = () => this._sequential && end <= this.availableBytes;
     if (!frontierCovers() && needed.some((i) => !this.bitmap[i])) {
       if (this.error) throw this.error;
-      for (const i of needed) if (!this.bitmap[i]) this.urgent.add(i);
+      // Background scans (subtitle extraction) pass urgent:false so they
+      // never steal concurrency from the seek/playhead chunks (v1.0.4).
+      if (urgent) for (const i of needed) if (!this.bitmap[i]) this.urgent.add(i);
       if (!this.started) await this.start();
       else if (!this.paused && this.acceptRanges) this._pump();
       await new Promise((resolve, reject) => {
@@ -742,12 +882,14 @@ export class ChunkEngine {
   _pump() {
     if (this.destroyed || this.paused || this.error || !this._store) return;
     while (this.inFlight.size < this.concurrency) {
+      if (this._fillHold && !this.urgent.size) this._fillHold = false;
       const idx = pickNextChunk({
         bitmap: this.bitmap,
         inFlight: this.inFlight,
         urgent: this.urgent,
         playheadChunk: this.playheadChunk,
         windowSize: this.windowSize,
+        fillHold: !!this._fillHold,
       });
       if (idx < 0) break;
       this.inFlight.add(idx);
@@ -806,12 +948,23 @@ export class ChunkEngine {
           throw err;
         }
         const buf = new Uint8Array(await res.arrayBuffer());
+        const fetchMs = Date.now() - t0; // headers + body
         if (buf.length !== end - start) {
           const err = new Error(`chunk ${idx}: got ${buf.length} bytes, expected ${end - start} (truncated?)`);
           err.kind = 'truncated'; err.retryable = true;
           throw err;
         }
+        const writeT0 = Date.now();
         await this._store.writeChunk(idx, start, buf);
+        const writeMs = Date.now() - writeT0;
+        this._chunkTimingCount = (this._chunkTimingCount || 0) + 1;
+        if (writeMs > 1000 || fetchMs > 10000 || this._chunkTimingCount % 25 === 0) {
+          emitLog(this.log, {
+            stage: 'chunk', technique: 'chunk-timing', host: hostOf(this.url),
+            status: writeMs > 1000 ? 'warn' : 'info', chunk: idx,
+            detail: `chunk ${idx} fetch=${fetchMs}ms write=${writeMs}ms (${(buf.length / 1048576).toFixed(1)} MiB, syncWrites=${!!this._store.syncWrites}, downloaded=${(this.downloadedBytes / 1048576).toFixed(0)} MiB)${writeMs > 1000 ? ' — storage write is the bottleneck' : ''}`,
+          });
+        }
         this.bitmap[idx] = 1;
         this.urgent.delete(idx);
         this._persistMeta();
@@ -938,8 +1091,7 @@ export class ChunkEngine {
               pendingLen = rest.length;
               if (chunkIdx >= this.totalChunks) break;
             }
-            const bps = value.length / Math.max(0.001, (Date.now() - t0) / 1000);
-            this._speedEma = this._speedEma === 0 ? bps : this._speedEma * 0.85 + bps * 0.15;
+            this._noteSequentialBytes(value.length);
           }
           if (pendingLen > 0 && chunkIdx < this.totalChunks) {
             const joined = new Uint8Array(pendingLen);

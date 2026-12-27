@@ -67,10 +67,18 @@ function pipeThrottled(stream, res, throttleBps) {
   res.on('close', () => { clearInterval(timer); stream.destroy(); });
 }
 
+const requestLog = []; // v1.0.4 seek proof: which ranges were fetched when
 const server = http.createServer((req, res) => {
   const u = new URL(req.url, `http://127.0.0.1:${port}`);
   const p = decodeURIComponent(u.pathname);
   const base = `http://127.0.0.1:${port}`;
+  if (p.startsWith('/trackmedia/')) requestLog.push({ t: Date.now(), path: p, range: req.headers.range || '' });
+  if (p === '/__requests') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
+    return res.end(JSON.stringify(requestLog));
+  }
+  // v1.0.4: throttled + range-tracked direct file (seek-ahead proof).
+  if (p.startsWith('/trackmedia/')) return sendFile(req, res, path.join(mediaDir, path.basename(p)), { cors: true, throttleBps: 512 * 1024 });
   if (p.startsWith('/media/')) return sendFile(req, res, path.join(mediaDir, path.basename(p)), { cors: true });
   // v1.0.3: throttled media (320 KiB/s) — growing-file player-start proof.
   if (p.startsWith('/slowmedia/')) return sendFile(req, res, path.join(mediaDir, path.basename(p)), { cors: true, throttleBps: 320 * 1024 });

@@ -171,3 +171,45 @@ test('growing frontier: read serves partial chunk before bitmap flush', async ()
   assert.equal(engine.progress.growing, true);
   engine.destroy();
 });
+
+test('pickNextChunk: fill forward from seek point before middle (v1.0.4)', () => {
+  const bitmap = new Uint8Array(20).fill(1);
+  bitmap[2] = 0;   // skipped middle
+  bitmap[12] = 0;  // ahead of seek point
+  // Window (10-11) done; forward fill must pick 12, NOT the middle hole 2.
+  assert.equal(pickNextChunk({ bitmap, inFlight: [], urgent: [], playheadChunk: 10, windowSize: 2 }), 12);
+  bitmap[12] = 1;
+  // Forward exhausted -> wrap backfills the middle so file completes.
+  assert.equal(pickNextChunk({ bitmap, inFlight: [], urgent: [], playheadChunk: 10, windowSize: 2 }), 2);
+});
+
+test('seekToByte: urgent seek chunks, stale urgent dropped, middle aborted', async () => {
+  const { ChunkEngine } = await import('../js/chunk-engine.js');
+  const logs = [];
+  const engine = new ChunkEngine({
+    fetchUrl: 'https://cdn.example.com/movie.mkv', size: 100 * MiB,
+    filename: 'movie.mkv', chunkSize: 2 * MiB, log: (e) => logs.push(e),
+  });
+  engine.urgent.add(3); // stale urgent from earlier position
+  let abortedMiddle = false; let abortedNear = false;
+  engine.controllers.set(5, { abort: () => { abortedMiddle = true; } });
+  engine.controllers.set(41, { abort: () => { abortedNear = true; } });
+  const idx = engine.seekToByte(40 * 2 * MiB);
+  assert.equal(idx, 40);
+  assert.equal(engine.playheadChunk, 40);
+  assert.ok(engine.urgent.has(40) && engine.urgent.has(43));
+  assert.ok(!engine.urgent.has(3), 'stale urgent dropped');
+  assert.equal(abortedMiddle, true, 'in-flight middle chunk aborted');
+  assert.equal(abortedNear, false, 'near-seek chunk kept');
+  assert.ok(logs.some((l) => l.technique === 'seek-priority'));
+  engine.destroy();
+});
+
+test('pickNextChunk: fillHold pauses sequential fill while urgent pending', () => {
+  const bitmap = new Uint8Array(30);
+  // Urgent seek chunk 20 in flight; window done; fill must NOT start middle.
+  assert.equal(pickNextChunk({ bitmap, inFlight: new Set([20]), urgent: new Set([20]), playheadChunk: 20, windowSize: 1, fillHold: true }), -1);
+  // Urgent landed -> fill resumes forward from playhead.
+  bitmap[20] = 1;
+  assert.equal(pickNextChunk({ bitmap, inFlight: [], urgent: new Set(), playheadChunk: 20, windowSize: 1, fillHold: true }), 21);
+});

@@ -34,7 +34,7 @@
 // Cross-origin media is never cached (it would blow the quota and go stale
 // behind expiring tokens anyway).
 
-const CACHE_NAME = 'linkstream-shell-v1.0.3'; // bump every release
+const CACHE_NAME = 'linkstream-shell-v1.0.4'; // bump every release
 const SHELL_FILES = [
   './',
   './index.html',

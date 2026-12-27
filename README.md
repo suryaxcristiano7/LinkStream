@@ -106,8 +106,8 @@ work; page links that block CORS need the Worker.
 ## Tests
 
 ```bash
-node --test tests/*.test.mjs     # 107 unit/fixture tests
-CHROME_BIN=<chrome> node tests/run-scenarios.mjs  # 12 headless scenarios, zero console errors asserted
+node --test tests/*.test.mjs     # 112 unit/fixture tests
+CHROME_BIN=<chrome> node tests/run-scenarios.mjs  # 15 headless scenarios, zero console errors asserted
 node tests/server.mjs 8931       # local Range/CORS server + landing fixtures
 CHROME_BIN=<chrome> node tests/e2e.mjs http://127.0.0.1:8931/ <eval.js> <shot.png>
 ```
@@ -124,6 +124,60 @@ as a candidate with range support. Phone (POVA) playback is the real verdict
 and is not claimed here.
 
 ## Changelog
+
+### v1.0.4 (2026-12-28) — seek logic: jump to the part, skip the middle
+- Surya's spec: "if user skips to a part that's not downloaded yet,
+  directly start fetching that part chunks and play the video instantly,
+  the middle chunks don't download, next ones downloads."
+- **Direct / stored-ZIP files do exactly that now:** seek chunk +
+  lookahead become urgent, stale urgent marks are dropped, in-flight
+  middle chunks are aborted so concurrency slots free immediately, and
+  fill continues forward from the seek point — the skipped middle only
+  backfills after EOF, so the file still completes to 100%. Background
+  subtitle scanning no longer steals chunk concurrency (`urgent:false`).
+  Seek bar downloaded-ranges underlay shows instant-seek territory.
+- **Deflate-ZIP:** instant random access into a deflate stream is
+  mathematically impossible client-side (no dictionary/state at an
+  offset) and is not faked. Seek beyond the inflated frontier is
+  **queued**: current playback keeps running, stage status shows
+  "Seeking to HH:MM — inflating X%, ETA ~…", playback jumps to the
+  target when inflation reaches it, a new seek replaces the queued
+  target, seeking back inside the frontier cancels instantly. Seek bar
+  shows the inflated frontier (amber) vs downloaded ranges.
+- **No more error 4 on seek:** rapid seeks coalesce latest-wins instead
+  of stacking remux restarts; transient video error 4 during a remux
+  restart is suppressed as a transition artefact; a failed seek
+  recovers playback at the previous position instead of leaving a dead
+  player; play() AbortError interruptions are warnings, not errors.
+- **Proxy speed decay root-caused (R2 direct MKV via Worker, v1.0.3):
+  0.48 → 0.04 MB/s):** Worker `/proxy` is pure body passthrough (no
+  buffering, no timeout) — the decay was client-side OPFS:
+  `createWritable({keepExistingData:true})` copies the whole existing
+  file into a swap file on every chunk write, O(file size) per chunk,
+  serialized through one queue. Fixed with a dedicated OPFS
+  sync-access worker (`js/opfs-worker.js`): in-place offset writes, no
+  copy, labelled fallback if unavailable. Per-chunk fetch/write timing
+  instrumentation logs every 25 chunks and warns when a storage write
+  exceeds 1 s, so any future decay names its bottleneck. Seek also
+  pauses sequential fill until urgent seek/demux chunks land
+  (`fillHold`), on top of aborting in-flight middle chunks.
+- **Parallel compressed download evaluated again, still not adopted:**
+  Surya's phone frontier ran ~2.8× realtime on one connection (42 s of
+  content in ~15 s) and cloud single-connection inflate measured
+  7–30 MB/s — the bottleneck for far seeks is deflate sequentiality,
+  not connection count, and parallel compressed chunks would double
+  OPFS (≈5.4 GB compressed+inner on his sample vs 10 GB quota), add
+  OPFS write contention with the inflater, and a second resume surface,
+  for at most a frontier-speed gain that cannot make far seeks instant.
+  Revisit only if phone logs show per-connection throttling below
+  realtime. Settings token is now trimmed on save (trailing-space paste
+  caused a real Worker 401).
+- Regressions: `v104-seek-direct` (throttled direct MKV, seek to 80%:
+  server range log proves target chunks requested before any middle
+  chunk, playback at target before 100%), `v104-seek-deflate` (queue →
+  seek-back cancel → re-queue → auto-jump, no error 4/diagnosis),
+  `v104-seek-queue` (queued-state screenshot). 112 unit tests, 15
+  scenarios.
 
 ### v1.0.3 (2026-12-28) — player starts from the inflated prefix
 - Root cause proven by read-offset instrumentation: MKV Cues sit at

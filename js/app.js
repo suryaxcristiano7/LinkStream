@@ -16,7 +16,7 @@
 import { ChunkEngine, redactUrl, hostOf, serializeBitmap } from './chunk-engine.js';
 import { ZipInflateEngine } from './zip-stream.js';
 
-const APP_VERSION = 'v1.0.3';
+const APP_VERSION = 'v1.0.4';
 
 const $ = (id) => document.getElementById(id);
 const els = {
@@ -364,7 +364,9 @@ function onEngineProgress(p) {
   els.pauseDlBtn.disabled = p.complete;
   els.pauseDlBtn.textContent = p.paused || p.error ? 'Resume download' : 'Pause download';
 
-  // Downloaded-ranges underlay on the seek bar.
+  // Downloaded-ranges underlay on the seek bar: instant-seek territory is
+  // visible. Growing (deflate) files also show the inflated frontier
+  // (partial chunk included) as a brighter segment.
   if (p.totalBytes > 0) {
     els.seekDownloaded.innerHTML = '';
     for (const [s, e] of p.downloadedRanges) {
@@ -374,6 +376,18 @@ function onEngineProgress(p) {
       seg.style.width = `${((e - s) / p.totalBytes) * 100}%`;
       els.seekDownloaded.appendChild(seg);
     }
+    if (p.growing && p.availableBytes > 0) {
+      const seg = document.createElement('div');
+      seg.className = 'seg frontier';
+      seg.style.left = '0%';
+      seg.style.width = `${(p.availableBytes / p.totalBytes) * 100}%`;
+      els.seekDownloaded.appendChild(seg);
+    }
+  }
+  // Queued deflate seek: keep the stage status honest and current.
+  if (state.seekQueuedTarget != null) {
+    const eta = state.seekQueuedEta;
+    setStageStatus(`Seeking to ${fmtTime(state.seekQueuedTarget)} — inflating ${p.availablePercent.toFixed(1)}%${eta != null ? `, ETA ~${fmtTime(eta)}` : ''}`);
   }
   writeStreamMappingThrottled();
 
@@ -574,14 +588,19 @@ function pause() {
 function seekTo(sec) {
   const dur = duration();
   const target = Math.max(0, dur ? Math.min(dur, sec) : sec);
-  if (state.mode === 'wasm' && state.player) state.player.seek(target);
-  else els.video.currentTime = target;
-  // Tell the chunk engine where playback now needs bytes.
+  // Engine first (v1.0.4): direct/stored files fetch the seek part NOW —
+  // urgent chunks, in-flight middle aborted, fill forward from the seek
+  // point. Deflate engines log the honest buffering notice instead.
   if (state.engine && dur > 0) {
     const byte = Math.floor((target / dur) * state.engine.size);
-    state.engine.prioritizeByte(byte);
-    state.engine.setPlayheadByte(byte);
+    if (state.engine.seekToByte) state.engine.seekToByte(byte);
+    else { state.engine.prioritizeByte(byte); state.engine.setPlayheadByte(byte); }
   }
+  if (state.mode === 'wasm' && state.player) {
+    Promise.resolve(state.player.seek(target)).catch((err) => {
+      addLog({ stage: 'decode', technique: 'player-seek', status: 'warn', detail: `seek to ${fmtTime(target)} failed: ${err.message} (player recovery keeps previous position)` });
+    });
+  } else els.video.currentTime = target;
   refreshTimeUi();
 }
 
@@ -697,7 +716,18 @@ function setMediaSession(title) {
 
 function onPlayerState(ev) {
   if (!ev || typeof ev !== 'object') return;
-  if (ev.type === 'time') refreshTimeUi();
+  if (ev.type === 'seek-queued') {
+    state.seekQueuedTarget = ev.target;
+    state.seekQueuedEta = ev.etaSeconds;
+    setStageStatus(`Seeking to ${fmtTime(ev.target)} — inflating ${(ev.inflatedPercent ?? 0).toFixed(1)}%${ev.etaSeconds != null ? `, ETA ~${fmtTime(ev.etaSeconds)}` : ''}`);
+  } else if (ev.type === 'seek-queue-done' || ev.type === 'seek-queue-cancelled') {
+    state.seekQueuedTarget = null;
+    state.seekQueuedEta = null;
+    setStageStatus('');
+    addLog({ stage: 'decode', technique: 'seek-queue', status: 'ok', detail: ev.type === 'seek-queue-done' ? `inflation reached ${fmtTime(ev.target)} — jumping to queued seek` : `queued seek to ${fmtTime(ev.target)} cancelled (${ev.reason})` });
+  } else if (ev.type === 'seek-recovered') {
+    addLog({ stage: 'decode', technique: 'seek-recovery', status: 'warn', detail: `seek to ${fmtTime(ev.target)} failed (${ev.error}) — playback recovered at ${fmtTime(ev.recoveredAt)}` });
+  } else if (ev.type === 'time') refreshTimeUi();
   else if (ev.type === 'tracks') {
     renderTrackChips(state.player?.tracks, state.player?.mode ? `mode: ${state.player.mode}` : '');
     const firstAudio = state.player?.tracks?.audio?.[0];
@@ -1159,7 +1189,7 @@ els.proxyBaseInput.addEventListener('change', () => {
   addLog({ stage: 'app', technique: 'settings', status: 'info', detail: settings.proxyBase ? `proxy base set: ${hostOf(settings.proxyBase)}` : 'proxy base cleared (direct only)' });
 });
 els.proxyTokenInput.addEventListener('change', () => {
-  settings.token = els.proxyTokenInput.value;
+  settings.token = els.proxyTokenInput.value.trim(); // trailing space on paste caused a real 401 (v1.0.3 phone log)
   saveSettings();
   addLog({ stage: 'app', technique: 'settings', status: 'info', detail: settings.token ? 'proxy token saved on this device' : 'proxy token cleared' });
 });

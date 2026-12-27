@@ -245,8 +245,7 @@ export class ZipInflateEngine extends ChunkEngine {
           pendingLen = rest.length;
           if (chunkIdx >= this.totalChunks) break;
         }
-        const bps = chunk.length / Math.max(0.001, (Date.now() - t0) / 1000);
-        this._speedEma = this._speedEma === 0 ? bps : this._speedEma * 0.85 + bps * 0.15;
+        this._noteSequentialBytes(chunk.length);
         if (this.inflatedBytes >= this.size) {
           try { await reader.cancel(); } catch { /* ignore */ }
           break;
