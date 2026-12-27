@@ -125,6 +125,30 @@ and is not claimed here.
 
 ## Changelog
 
+### v1.0.2 (2026-12-28) — ZIP actually triggers on the real path
+- Root cause: ddl serves `application/x-zip` + `Content-Disposition:
+  attachment`; Worker `isMediaResponse()` treated attachment as media and
+  ran before the ZIP check, returning the archive as `type:'file'`. ZIP
+  detection now runs first at every layer (Worker, frontend resolver, app
+  guarantee `ensureZipResolved`): any `.zip`/`.mkv.zip`/zip-mime candidate
+  from any resolve path is zip-probed (via proxy when configured, since ddl
+  does not expose Content-Range) and routed to stored/inflate mode.
+  Octet-stream archives detected by PK magic.
+- Player honesty: direct-playback failure throws (no more "player loaded"
+  when nothing plays), identical diagnostics/play() rejections capped,
+  ZIP-wrapper-at-player diagnosis, re-resolve only on chunk 401/403.
+  Direct-probe log now names the Content-Range expose-headers limitation.
+- Audio/Subs buttons show track counts (`Audio (2)`), menus label
+  language/codec/channels, external subtitle file loading in Subs menu.
+- Pixeldrain `hotlink_detected` proven to trigger on
+  `Sec-Fetch-Site: cross-site` (browser-forbidden header): direct browser
+  playback of free files is blocked by design, viewer works same-origin,
+  no captcha. Worker upstream fetches send no Sec-Fetch/Origin/Referer
+  (clean first, referer variant on 403, variants logged); frontend fetches
+  use `referrerPolicy:'no-referrer'`. If the Worker still 403s, Cloudflare
+  egress is ASN-flagged — another mirror or a non-Cloudflare server fetch
+  (Oracle VPS phase-2) is the route.
+
 ### v1.0.1 (2026-12-28) — phone-log fixes
 - Pixeldrain `/api/file/{id}` and `/file/{id}` links recognised as known
   direct candidates (previously only `/u/{id}`), validated via `/info` +

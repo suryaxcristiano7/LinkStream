@@ -84,6 +84,7 @@ export class WasmPlayer {
     this.onState = onState;
 
     this.mode = null;               // 'hls' | 'mse-remux' | 'webcodecs' | 'direct'
+    this._diagSeen = new Map();
     this.tracks = { video: [], audio: [], subtitle: [] };
     this.duration = NaN;
     this._paused = true;
@@ -124,6 +125,12 @@ export class WasmPlayer {
   // ---- diagnostics -------------------------------------------------------
   _diag(stage, technique, codec, err, detail = '') {
     const error = errStr(err);
+    // Cap identical diagnostics per load (no repeated play()/error spam).
+    this._diagSeen ??= new Map();
+    const key = `${stage}|${technique}|${error}`;
+    const seen = (this._diagSeen.get(key) || 0) + 1;
+    this._diagSeen.set(key, seen);
+    if (seen > 2) return;
     this.log(`[diagnostic] stage=${stage} technique=${technique} codec=${codec ?? '-'} error=${error}${detail ? ` detail=${detail}` : ''}`);
     this.onState({
       type: 'diagnostic', stage, technique, codec: codec ?? null, error,
@@ -230,8 +237,15 @@ export class WasmPlayer {
     });
     if (Number.isFinite(this.video.duration)) this.duration = this.video.duration;
     if (this.video.error) {
-      this._diag('decode', 'direct', this.tracks.video[0]?.codec ?? null,
-        new Error(`direct playback error code=${this.video.error.code}`), reason);
+      const code = this.video.error.code;
+      const name = this._loadArgs?.filename || '';
+      const zipHint = /\.zip$/i.test(name)
+        ? ' — this is a ZIP archive wrapper that reached the player un-unwrapped (zip detection missed upstream); the inner media file must be inflated first'
+        : '';
+      const err = new Error(`direct playback failed: video element error code=${code} (4=src-not-supported)${zipHint}`);
+      this._diag('decode', 'direct', this.tracks.video[0]?.codec ?? null, err, reason);
+      // Throw: load() must not resolve as "player loaded" when nothing plays.
+      throw err;
     }
   }
 

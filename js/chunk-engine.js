@@ -326,6 +326,7 @@ export class ChunkEngine {
           headers: { Range: 'bytes=0-0' },
           credentials: 'omit',
           redirect: 'follow',
+          referrerPolicy: 'no-referrer',
         });
         const ms = Date.now() - t0;
         if (res.status === 206) {
@@ -334,7 +335,12 @@ export class ChunkEngine {
           const size = m ? Number(m[1]) : NaN;
           await res.arrayBuffer().catch(() => {});
           if (!Number.isFinite(size) || size <= 0) {
-            throw new Error(`206 but no usable Content-Range total ("${cr}") — cannot chunk this file`);
+            // 206 arrived, so CORS read itself works; the host just does not
+            // expose Content-Range (no Access-Control-Expose-Headers), so JS
+            // cannot read the total. Proxy route exposes it — correct fallback.
+            const err = new Error('206 range OK but Content-Range total not readable cross-origin (host sends no Access-Control-Expose-Headers for Content-Range) — cannot chunk direct; proxy route exposes it');
+            err.kind = 'range-not-exposed';
+            throw err;
           }
           const info = {
             size,
@@ -395,11 +401,13 @@ export class ChunkEngine {
         const ms = Date.now() - t0;
         if (err && err.status) { lastError = err; continue; }
         // fetch() rejecting here is almost always CORS (direct) or network.
-        const detail = route.via === 'direct'
-          ? `direct fetch failed (${err.message}) — likely CORS: host does not allow cross-origin reads`
-          : `proxy fetch failed (${err.message}) — proxy unreachable or upstream blocked`;
+        const detail = err.kind === 'range-not-exposed'
+          ? `direct route unusable: ${err.message}`
+          : route.via === 'direct'
+            ? `direct fetch failed (${err.message}) — likely CORS: host does not allow cross-origin reads`
+            : `proxy fetch failed (${err.message}) — proxy unreachable or upstream blocked`;
         attempts.push({ technique: route.technique, status: 'network', detail });
-        emitLog(log, { stage: 'probe', technique: route.technique, host: hostOf(url), status: 'error', ms, kind: route.via === 'direct' ? 'cors-or-network' : 'network', detail });
+        emitLog(log, { stage: 'probe', technique: route.technique, host: hostOf(url), status: 'warn', ms, kind: err.kind || (route.via === 'direct' ? 'cors-or-network' : 'network'), detail });
         const wrapped = new Error(detail + (proxyBase || route.via === 'proxy' ? '' : '; set a proxy base in Settings to route around CORS'));
         wrapped.kind = route.via === 'direct' ? 'cors-or-network' : 'network';
         wrapped.via = route.via;
@@ -723,6 +731,7 @@ export class ChunkEngine {
           headers: { Range: `bytes=${this.baseOffset + start}-${this.baseOffset + end - 1}` },
           credentials: 'omit',
           redirect: 'follow',
+          referrerPolicy: 'no-referrer',
           signal: controller.signal,
         });
         if (res.status !== 206) {
@@ -836,7 +845,7 @@ export class ChunkEngine {
       while (!this.destroyed && !this.paused && !this.complete) {
         attempt++;
         try {
-          const res = await fetch(this.fetchUrl, { credentials: 'omit', redirect: 'follow', signal: controller.signal });
+          const res = await fetch(this.fetchUrl, { credentials: 'omit', redirect: 'follow', referrerPolicy: 'no-referrer', signal: controller.signal });
           if (!res.ok || !res.body) {
             const cls = classifyHttpStatus(res.status);
             const err = new Error(`single-stream: ${cls.hint}`);

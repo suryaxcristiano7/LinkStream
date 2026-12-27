@@ -19,15 +19,16 @@ const mediaDir = path.join(root, 'tests', 'media');
 const port = Number(process.argv[2] || 8931);
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.mp4': 'video/mp4', '.mkv': 'video/x-matroska', '.ass': 'text/plain', '.srt': 'text/plain', '.svg': 'image/svg+xml', '.png': 'image/png', '.wasm': 'application/wasm', '.zip': 'application/x-zip' };
 
-function sendFile(req, res, file, { cors = false, range = true } = {}) {
+function sendFile(req, res, file, { cors = false, range = true, expose = true, disposition = null } = {}) {
   let stat;
   try { stat = fs.statSync(file); } catch { res.writeHead(404); return res.end('not found'); }
   const type = MIME[path.extname(file)] || 'application/octet-stream';
   const headers = { 'Content-Type': type, 'Accept-Ranges': range ? 'bytes' : 'none' };
+  if (disposition) headers['Content-Disposition'] = disposition;
   if (cors) Object.assign(headers, {
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Headers': 'Range,Authorization,X-LinkStream-Token',
-    'Access-Control-Expose-Headers': 'Content-Range,Content-Length,Accept-Ranges,Content-Disposition',
+    ...(expose ? { 'Access-Control-Expose-Headers': 'Content-Range,Content-Length,Accept-Ranges,Content-Disposition' } : {}),
     'Cross-Origin-Resource-Policy': 'cross-origin',
   });
   if (req.method === 'OPTIONS') { res.writeHead(204, headers); return res.end(); }
@@ -50,6 +51,23 @@ const server = http.createServer((req, res) => {
   const p = decodeURIComponent(u.pathname);
   const base = `http://127.0.0.1:${port}`;
   if (p.startsWith('/media/')) return sendFile(req, res, path.join(mediaDir, path.basename(p)), { cors: true });
+  // v1.0.2 regression: GDrive ddl shape — x-zip + attachment, CORS * but
+  // Content-Range NOT exposed (direct chunk probe cannot read total).
+  if (p.startsWith('/ddl/')) return sendFile(req, res, path.join(mediaDir, path.basename(p)), { cors: true, expose: false, disposition: 'attachment' });
+  // Mock OLD (v1.0.1) Worker: resolve mis-returns the zip as type:'file'.
+  if (p === '/mockproxy/resolve') {
+    const target = u.searchParams.get('url') || '';
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': 'X-LinkStream-Token' });
+    return res.end(JSON.stringify({
+      type: 'file', url: target, filename: '12.Strong.2018.mkv.zip',
+      contentType: 'application/x-zip', via: 'direct-sniff',
+      attempts: [{ technique: 'direct-sniff', outcome: 'found', detail: 'HTTP 206 application/x-zip disposition attachment' }],
+    }));
+  }
+  if (p === '/mockproxy/proxy') {
+    const target = u.searchParams.get('url') || '';
+    return sendFile(req, res, path.join(mediaDir, path.basename(new URL(target).pathname)), { cors: true, disposition: 'attachment' });
+  }
   if (p.startsWith('/nocors/')) return sendFile(req, res, path.join(mediaDir, path.basename(p)), { cors: false });
   if (p.startsWith('/norange/')) return sendFile(req, res, path.join(mediaDir, path.basename(p)), { cors: true, range: false });
   if (p === '/page/jw') {

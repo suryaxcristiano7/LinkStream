@@ -345,8 +345,13 @@ export function describeHttpError({ status = 0, contentType = '', body = '', url
   if (/hotlink_detected/i.test(text)) {
     return {
       code: 'hotlink_detected',
-      reason: `Pixeldrain hotlink protection (HTTP ${status} hotlink_detected): Pixeldrain only allows hotlinking/direct embedding for premium accounts, so it refused this request from your IP/session. Body: ${snippet}`,
-      nextAction: proxyHint,
+      // Proven by header bisection (2026-12-28): the trigger is
+      // Sec-Fetch-Site: cross-site, which browsers always send on
+      // cross-origin fetch/<video> and cannot be removed (forbidden
+      // header). Viewer page is same-origin, so it plays there; no
+      // captcha is involved. Server-side fetch sends no Sec-Fetch-*.
+      reason: `Pixeldrain cross-site embedding blocked (HTTP ${status} hotlink_detected): free Pixeldrain files refuse cross-site browser requests (Sec-Fetch-Site: cross-site, which the browser always sends from this site and cannot be removed). The Pixeldrain viewer page itself is same-origin, so it plays there — no captcha involved. Body: ${snippet}`,
+      nextAction: (proxyConfigured ? '' : 'Add your proxy URL + token in Settings and retry. ') + 'Route through the LinkStream proxy: the Worker fetches server-side with no Sec-Fetch/Origin/Referer headers. If the proxy route also returns hotlink_detected, Cloudflare egress is ASN/IP-flagged by Pixeldrain — then use another mirror/ddl link for this file (a non-Cloudflare server fetch, e.g. the planned Oracle VPS, passes). Do not retry direct: browser cross-site playback of free Pixeldrain files is blocked by design.',
     };
   }
   if (/file_rate_limited_captcha_required/i.test(text)) {
@@ -931,6 +936,7 @@ async function fetchRangeBytes(fetchImpl, url, start, end) {
   const res = await fetchImpl(url, {
     headers: { Range: `bytes=${start}-${end}`, Accept: '*/*' },
     credentials: 'omit',
+    referrerPolicy: 'no-referrer',
   });
   if (!res.ok && res.status !== 206) {
     const ct = res.headers.get('content-type') || '';
@@ -1076,6 +1082,8 @@ function resultFromCandidate(candidate, extra = {}) {
   return {
     type: candidate.kind || mediaKind(candidate.url) || 'file',
     url: candidate.url,
+    contentType: candidate.contentType || null,
+    zipLike: Boolean(candidate.zipLike),
     filename: extra.filename || candidate.filename || filenameFromUrl(candidate.url),
     ...(extra.size || candidate.size ? { size: extra.size || candidate.size } : {}),
     candidates: extra.candidates || [candidate],
@@ -1086,6 +1094,51 @@ function resultFromCandidate(candidate, extra = {}) {
     ...(extra.wait ? { wait: extra.wait } : {}),
     ...(extra.hops ? { hops: extra.hops } : {}),
     ...(extra.title ? { title: extra.title } : {}),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// ZIP guarantee layer (v1.0.2): ANY resolved file candidate that looks like a
+// ZIP wrapper (.zip/.mkv.zip name, zip mime, zipLike flag from the Worker)
+// is zip-probed before it can reach the chunk engine / demuxer, regardless
+// of which resolve path produced it (proxy-file, direct, known-host,
+// candidate-pick). v1.0.1's Worker returned the ddl .mkv.zip as type:'file'
+// (attachment disposition beat the zip check) and archive bytes hit demux.
+export function looksLikeZipCandidate(resolved) {
+  if (!resolved || resolved.type === 'zip' || resolved.type === 'hls' || resolved.type === 'dash') return false;
+  if (resolved.zipLike) return true;
+  if (isZipContentType(resolved.contentType || '')) return true;
+  if (/\.zip$/i.test(String(resolved.filename || ''))) return true;
+  return looksLikeZipUrl(resolved.url || '');
+}
+
+export async function ensureZipResolved(resolved, { proxyBase = '', token = '', fetchImpl = (...a) => fetch(...a), say = () => {} } = {}) {
+  if (!looksLikeZipCandidate(resolved)) return resolved;
+  const base = String(proxyBase || '').replace(/\/+$/, '');
+  // Probe through the proxy when configured: ddl hosts serve CORS * but do
+  // NOT expose Content-Range, so a direct probe cannot read the central
+  // directory / inner size. The Worker /proxy route exposes it.
+  const routedFetch = base
+    ? (u, opts) => fetchImpl(String(u).startsWith(base) ? u
+        : `${base}/proxy?url=${encodeURIComponent(u)}${token ? `&token=${encodeURIComponent(token)}` : ''}`, opts)
+    : fetchImpl;
+  say(`[found] zip-guard: resolved candidate "${resolved.filename || resolved.url}" looks like a ZIP wrapper (type=${resolved.type} via ${resolved.via || '?'}${resolved.contentType ? `, ${resolved.contentType}` : ''}) — probing archive headers before download${base ? ' via proxy' : ''}`);
+  let zip;
+  try {
+    zip = await probeZip(resolved.url, { fetchImpl: routedFetch, say });
+  } catch (err) {
+    if (!base) throw err;
+    say(`[error] zip-guard: proxy zip probe failed (${err?.message || err}); retrying direct`);
+    zip = await probeZip(resolved.url, { fetchImpl, say });
+  }
+  say(`[found] zip-guard: inner "${zip.innerFilename}" method ${zip.method} — routing to ${zip.method === 0 ? 'stored parallel chunks' : 'deflate inflate engine'}, archive bytes will not reach the demuxer`);
+  return {
+    ...resolved,
+    type: 'zip',
+    filename: zip.innerFilename,
+    ...(zip.innerSize ? { size: zip.innerSize } : {}),
+    zip,
+    via: 'zip-stream',
   };
 }
 
@@ -1178,7 +1231,7 @@ export async function resolveLink(input, options = {}) {
           ...(info?.size || rangeTotal ? { size: info?.size || rangeTotal } : {}),
         };
         attempts.push({ technique: 'known-pixeldrain-probe', outcome: 'found', detail: `HTTP ${probeRes.status} ${pct} ${pcr}`.trim() });
-        return resultFromCandidate(candidate, { via: known.technique, attempts });
+        return ensureZipResolved(resultFromCandidate(candidate, { via: known.technique, attempts }), { proxyBase: base, token, fetchImpl, say });
       }
       const body = await probeRes.text().catch(() => '');
       const described = describeHttpError({
@@ -1218,10 +1271,10 @@ export async function resolveLink(input, options = {}) {
       technique: known.technique,
       techniques: [known.technique],
     };
-    return resultFromCandidate(candidate, {
+    return ensureZipResolved(resultFromCandidate(candidate, {
       via: known.technique,
       attempts: [{ technique: known.technique, outcome: 'found', detail: known.detail }],
-    });
+    }), { proxyBase: base, token, fetchImpl, say });
   }
   if (known && !known.url) say(`[none] ${known.technique}: ${known.detail}`);
 
@@ -1229,10 +1282,10 @@ export async function resolveLink(input, options = {}) {
   if (directKind && !known?.url) {
     say(`[found] direct-url: pathname is a ${directKind} URL; playback engine will probe it`);
     const candidate = { url, kind: directKind, score: 100, technique: 'direct-url', techniques: ['direct-url'] };
-    return resultFromCandidate(candidate, {
+    return ensureZipResolved(resultFromCandidate(candidate, {
       via: 'direct-url',
       attempts: [{ technique: 'direct-url', outcome: 'found', detail: `${directKind} extension on ${redactUrl(url)}` }],
-    });
+    }), { proxyBase: base, token, fetchImpl, say });
   }
 
   async function proxyResolve(targetUrl, form, isRetry) {
@@ -1290,22 +1343,24 @@ export async function resolveLink(input, options = {}) {
     if (data.type === 'file') {
       const kind = mediaKind(data.url) || (/mpegurl/i.test(data.contentType || '') ? 'hls' : /dash/i.test(data.contentType || '') ? 'dash' : 'file');
       say(`[found] proxy-file: ${kind} at ${redactUrl(data.url)} via ${data.via || 'proxy'}`);
-      return {
+      return ensureZipResolved({
         type: kind,
         url: data.url,
+        contentType: data.contentType || null,
+        zipLike: Boolean(data.zipLike),
         filename: data.filename || filenameFromUrl(data.url),
         candidates: data.candidates?.length ? data.candidates : [{ url: data.url, kind, score: 100, technique: data.via || 'proxy-file', techniques: [data.via || 'proxy-file'], validated: true }],
         via: data.via || 'proxy-resolve',
         subtitles: data.subtitles || [],
         attempts: data.attempts || [],
         hops: data.hops || [],
-      };
+      }, { proxyBase: base, token, fetchImpl, say });
     }
 
     const candidate = pickCandidate(data.candidates || []);
     if (candidate) {
       say(`[found] candidate-pick: ${candidate.kind} score ${candidate.score}${candidate.validated ? ' (validated)' : ' (unvalidated; engine will probe)'} via ${candidate.technique}: ${redactUrl(candidate.url)}`);
-      return resultFromCandidate(candidate, {
+      return ensureZipResolved(resultFromCandidate(candidate, {
         candidates: data.candidates,
         subtitles: data.subtitles || [],
         attempts: data.attempts || [],
@@ -1313,7 +1368,7 @@ export async function resolveLink(input, options = {}) {
         wait: data.wait || data.countdown || null,
         hops: data.hops || [],
         title: data.title || null,
-      });
+      }), { proxyBase: base, token, fetchImpl, say });
     }
 
     const formToFollow = (data.forms || []).find((f) => !f.hasPassword);
@@ -1391,8 +1446,18 @@ export async function resolveLink(input, options = {}) {
         forms: [],
       };
     };
-    const isMediaType = (ct, disposition) =>
-      /^(video|audio)\//i.test(ct) || /mpegurl|dash\+xml|octet-stream|x-matroska/i.test(ct) || /attachment/i.test(disposition);
+    const isMediaType = (ct, disposition, u = '') =>
+      !isZipContentType(ct) && !looksLikeZipUrl(u, disposition) &&
+      (/^(video|audio)\//i.test(ct) || /mpegurl|dash\+xml|octet-stream|x-matroska/i.test(ct) || /attachment/i.test(disposition));
+    // PK magic for archives hiding behind octet-stream/attachment + media name.
+    const hasZipMagic = async (u, ct, disposition) => {
+      if (/^(video|audio)\//i.test(ct) || /mpegurl|dash\+xml/i.test(ct)) return false;
+      if (!/octet-stream/i.test(ct) && !/attachment/i.test(disposition || '')) return false;
+      try {
+        const { bytes } = await fetchRangeBytes(fetchImpl, u, 0, 3);
+        return bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04;
+      } catch { return false; }
+    };
     try {
       if (form) {
         const method = (form.method || 'POST').toUpperCase();
@@ -1424,7 +1489,7 @@ export async function resolveLink(input, options = {}) {
           const hct = headRes.headers.get('content-type') || '';
           const hdisp = headRes.headers.get('content-disposition') || '';
           say(`[${headRes.ok ? 'found' : 'none'}] direct-sniff: HEAD -> HTTP ${headRes.status} ${hct || 'no content-type'}`);
-          if (headRes.ok && isMediaType(hct, hdisp)) {
+          if (headRes.ok && isMediaType(hct, hdisp, headRes.url || pageUrl) && !(await hasZipMagic(headRes.url || pageUrl, hct, hdisp))) {
             return mediaResult(headRes, headRes.url || pageUrl, hct, hdisp);
           }
           // Not media per HEAD: fetch the page body (a page, not media).
@@ -1445,7 +1510,7 @@ export async function resolveLink(input, options = {}) {
     const contentRange = response.headers.get('content-range') || '';
     const acceptRanges = response.headers.get('accept-ranges') || '';
     say(`[${response.ok ? 'found' : 'wall'}] direct-sniff: probe -> HTTP ${response.status} ${contentType || 'no content-type'}${contentRange ? ` · content-range ${contentRange}` : ''}${acceptRanges ? ` · accept-ranges ${acceptRanges}` : ''} at ${redactUrl(finalUrl)}`);
-    if (response.ok && (isZipContentType(contentType) || looksLikeZipUrl(finalUrl, disposition))) {
+    if (response.ok && (isZipContentType(contentType) || looksLikeZipUrl(finalUrl, disposition) || await hasZipMagic(finalUrl, contentType, disposition))) {
       // Streaming-ZIP download (GDrive ddl family): NEVER read the archive
       // body as a page. Cancel the probe body and parse headers via small
       // range fetches instead.
@@ -1476,7 +1541,7 @@ export async function resolveLink(input, options = {}) {
         forms: [],
       };
     }
-    if (response.ok && isMediaType(contentType, disposition)) {
+    if (response.ok && isMediaType(contentType, disposition, finalUrl)) {
       try { await response.body?.cancel(); } catch { /* never download the file to sniff it */ }
       return mediaResult(response, finalUrl, contentType, disposition);
     }
@@ -1674,14 +1739,14 @@ export async function resolveLink(input, options = {}) {
   }
   if (candidate) {
     say(`[found] candidate-pick: ${candidate.kind} score ${candidate.score} via ${candidate.technique}: ${redactUrl(candidate.url)} (engine will probe; no proxy validation)`);
-    return resultFromCandidate(candidate, {
+    return ensureZipResolved(resultFromCandidate(candidate, {
       candidates: page.candidates,
       subtitles: page.subtitles,
       attempts: page.attempts,
       walls: page.walls,
       wait: page.wait || null,
       title: page.title || null,
-    });
+    }), { proxyBase: base, token, fetchImpl, say });
   }
   if (page.httpError) {
     const err = new Error(`${page.httpError.reason} Next: ${page.httpError.nextAction}`);

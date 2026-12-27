@@ -138,3 +138,18 @@ test('hashString is stable and input-sensitive', () => {
   assert.equal(hashString('https://a.b/f|123'), hashString('https://a.b/f|123'));
   assert.notEqual(hashString('https://a.b/f|123'), hashString('https://a.b/f|124'));
 });
+
+test('probe fetch uses referrerPolicy no-referrer', async () => {
+  const { ChunkEngine } = await import('../js/chunk-engine.js');
+  const original = globalThis.fetch;
+  let seenOpts = null;
+  globalThis.fetch = async (url, opts) => {
+    seenOpts = opts;
+    return new Response('x', { status: 206, headers: { 'content-range': 'bytes 0-0/1000', 'content-type': 'video/x-matroska' } });
+  };
+  try {
+    const info = await ChunkEngine.probe('https://cdn.example.com/movie.mkv', {});
+    assert.equal(info.size, 1000);
+    assert.equal(seenOpts.referrerPolicy, 'no-referrer');
+  } finally { globalThis.fetch = original; }
+});

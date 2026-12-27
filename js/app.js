@@ -16,7 +16,7 @@
 import { ChunkEngine, redactUrl, hostOf, serializeBitmap } from './chunk-engine.js';
 import { ZipInflateEngine } from './zip-stream.js';
 
-const APP_VERSION = 'v1.0.1';
+const APP_VERSION = 'v1.0.2';
 
 const $ = (id) => document.getElementById(id);
 const els = {
@@ -420,6 +420,15 @@ els.clearBtn.addEventListener('click', async () => {
 // ---------------------------------------------------------------------------
 
 function renderTrackChips(tracks, mode) {
+  // Audio/Subs buttons: always visible in the control row; label carries
+  // track count as soon as tracks are known, disabled only when none.
+  const nAudio = tracks?.audio?.length || 0;
+  const nSubs = tracks?.subtitle?.length || 0;
+  els.audioBtn.textContent = nAudio ? `Audio (${nAudio})` : 'Audio';
+  els.subsBtn.textContent = nSubs ? `Subs (${nSubs})` : 'Subs';
+  els.audioBtn.disabled = !nAudio;
+  els.audioBtn.classList.toggle('has-tracks', nAudio > 0);
+  els.subsBtn.classList.toggle('has-tracks', nSubs > 0);
   els.trackChips.innerHTML = '';
   const add = (text, plain = false) => {
     const span = document.createElement('span');
@@ -480,7 +489,8 @@ els.speedBtn.addEventListener('click', () => {
 });
 
 function trackLabel(t) {
-  return [t.label, t.language, t.codec, t.channels ? `${t.channels}ch` : ''].filter(Boolean).join(' · ') || `Track ${t.id}`;
+  const parts = [t.label, t.language, t.codec, t.channels ? `${t.channels}ch` : ''].filter(Boolean);
+  return [...new Set(parts)].join(' · ') || `Track ${t.id}`;
 }
 els.audioBtn.addEventListener('click', () => {
   const tracks = state.player?.tracks?.audio || [];
@@ -491,10 +501,33 @@ els.audioBtn.addEventListener('click', () => {
   }, state.mode === 'wasm' ? 'No audio tracks reported yet' : 'Track switching needs the WASM player');
   toggleMenu(els.audioMenu);
 });
+const subFileInput = document.createElement('input');
+subFileInput.type = 'file';
+subFileInput.accept = '.srt,.vtt,.ass,.ssa,text/plain';
+subFileInput.hidden = true;
+document.body.appendChild(subFileInput);
+subFileInput.addEventListener('change', async () => {
+  const file = subFileInput.files?.[0];
+  subFileInput.value = '';
+  if (!file || !state.player) return;
+  try {
+    const id = await state.player.loadSubtitleFile(file);
+    state.subtitleTrackId = id;
+    renderTrackChips(state.player.tracks, state.player.mode ? `mode: ${state.player.mode}` : '');
+    addLog({ stage: 'subtitle', technique: 'external-file', status: 'ok', detail: `external subtitles loaded: ${file.name}` });
+  } catch (err) {
+    addLog({ stage: 'subtitle', technique: 'external-file', status: 'error', detail: `external subtitle failed: ${err.message}` });
+  }
+});
 els.subsBtn.addEventListener('click', () => {
   const tracks = state.player?.tracks?.subtitle || [];
-  const items = [{ id: null, label: 'Off' }, ...tracks.map((t) => ({ id: t.id, label: trackLabel(t) }))];
+  const items = [
+    { id: null, label: 'Off' },
+    ...tracks.map((t) => ({ id: t.id, label: trackLabel(t) })),
+    { id: '__load_file__', label: 'Load subtitle file…' },
+  ];
   buildMenu(els.subsMenu, items, state.subtitleTrackId, (id) => {
+    if (id === '__load_file__') { subFileInput.click(); return; }
     state.subtitleTrackId = id;
     if (state.player) state.player.setSubtitleTrack(id);
     addLog({ stage: 'subtitle', technique: 'subtitle-track', status: 'info', detail: `subtitles → ${id === null ? 'off' : id}` });
@@ -506,11 +539,25 @@ els.subsBtn.addEventListener('click', () => {
 // Transport controls
 // ---------------------------------------------------------------------------
 
+let playRejectLog = { msg: '', count: 0 };
+function logPlayRejected(err) {
+  // Cap identical play() rejection spam (v1.0.1 logged it on every tap/retry
+  // while nothing was playable). First occurrence + a suppressed count.
+  if (err.message === playRejectLog.msg) {
+    playRejectLog.count++;
+    if (playRejectLog.count === 3) {
+      addLog({ stage: 'decode', technique: 'player-play', status: 'warn', detail: `play() still rejected (${err.message}) — further identical rejections suppressed` });
+    }
+    return;
+  }
+  playRejectLog = { msg: err.message, count: 1 };
+  addLog({ stage: 'decode', technique: 'player-play', status: 'warn', detail: `play() rejected: ${err.message}` });
+}
 function play() {
   const dur = duration();
   if (dur > 0 && currentTime() >= dur - 0.3) seekTo(0); // replay from end
-  if (state.mode === 'wasm' && state.player) Promise.resolve(state.player.play()).catch((err) => addLog({ stage: 'decode', technique: 'player-play', status: 'warn', detail: `play() rejected: ${err.message}` }));
-  else els.video.play().catch((err) => addLog({ stage: 'decode', technique: 'video-element', status: 'warn', detail: `play() rejected: ${err.message}` }));
+  if (state.mode === 'wasm' && state.player) Promise.resolve(state.player.play()).catch(logPlayRejected);
+  else els.video.play().catch(logPlayRejected);
   requestWakeLock();
 }
 function pause() {
@@ -826,6 +873,16 @@ async function openLink(input, { isRetryAfterWait = false } = {}) {
       }
     }
     if (!resolved || !resolved.url) throw new Error('resolver returned no playable URL');
+    // ZIP guarantee layer (v1.0.2): whatever path produced this candidate
+    // (proxy-file, direct, known-host), a .zip/.mkv.zip wrapper is probed
+    // and routed to zip mode here — archive bytes never reach the demuxer.
+    if (resolver?.ensureZipResolved) {
+      resolved = await resolver.ensureZipResolved(resolved, {
+        proxyBase: settings.proxyBase || undefined,
+        token: settings.token || undefined,
+        say: (m) => addLog({ stage: 'resolve', technique: 'zip-guard', host: hostOf(resolved.url), status: 'info', detail: String(m).replace(/^\[[a-z]+\]\s*/, '') }),
+      });
+    }
     state.resolved = resolved;
     state.filename = resolved.filename || '';
     state.directUrl = resolved.url;
@@ -863,13 +920,27 @@ async function openLink(input, { isRetryAfterWait = false } = {}) {
       // chunks at an offset; deflate = sequential single-connection inflate.
       const z = resolved.zip;
       if (!z.innerSize) throw new Error('ZIP entry inner size unknown (no central directory) — cannot stream safely; download/extract it manually or hand off to VLC/MX');
+      // Route the archive fetch like any file: ddl hosts don't expose
+      // Content-Range cross-origin, so direct chunking can't verify ranges;
+      // ChunkEngine.probe picks direct vs proxy accordingly.
+      let zipFetchUrl = resolved.url;
+      try {
+        const outer = await ChunkEngine.probe(resolved.url, {
+          proxyBase: settings.proxyBase || undefined,
+          token: settings.token || undefined,
+          log: moduleLog('probe'),
+        });
+        zipFetchUrl = outer.fetchUrl;
+      } catch (err) {
+        addLog({ stage: 'probe', technique: 'zip-stream', host: hostOf(resolved.url), status: 'warn', detail: `outer archive probe failed (${err.message}); fetching archive direct` });
+      }
       probe = {
         size: z.innerSize,
         contentType: /\.mkv$/i.test(z.innerFilename) ? 'video/x-matroska' : 'video/mp4',
         filename: z.innerFilename,
         acceptRanges: z.method === 0,
         via: z.method === 0 ? 'zip-stored' : 'zip-deflate',
-        fetchUrl: resolved.url,
+        fetchUrl: zipFetchUrl,
         url: resolved.url,
       };
       addLog({ stage: 'probe', technique: 'zip-stream', host: hostOf(resolved.url), status: 'ok', detail: `ZIP ${z.method === 0 ? 'stored: parallel chunks with offset shift, full seek' : 'deflate: sequential inflate on one connection (no parallel boost possible), seek inside inflated portion only'} · inner "${z.innerFilename}" ${(z.innerSize / 1048576).toFixed(1)} MiB · data offset ${z.dataOffset}` });
@@ -979,6 +1050,14 @@ async function openLink(input, { isRetryAfterWait = false } = {}) {
 /** Re-resolve the original link for a fresh URL and resume the same engine. */
 els.reresolveBtn.addEventListener('click', async () => {
   if (!state.input || !state.engine) return;
+  // Only re-resolve on an actual chunk 401/403 (expired/IP-bound token).
+  // Player errors / healthy downloads must not trigger it (v1.0.1 log:
+  // re-resolve fired while chunks were downloading fine).
+  const engErr = state.engine.error;
+  if (!engErr || ![401, 403].includes(engErr.status)) {
+    addLog({ stage: 'resolve', technique: 're-resolve', status: 'warn', detail: `re-resolve skipped: no chunk 401/403 recorded (download ${engErr ? `error: ${engErr.message}` : 'healthy'}) — re-resolve only fixes expired/IP-bound tokens` });
+    return;
+  }
   els.reresolveBtn.disabled = true;
   try {
     addLog({ stage: 'resolve', technique: 're-resolve', host: hostOf(state.input), status: 'info', detail: 're-resolving original link for a fresh URL (403/token-expired recovery)' });

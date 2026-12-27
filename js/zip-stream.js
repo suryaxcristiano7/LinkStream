@@ -168,6 +168,7 @@ export class ZipInflateEngine extends ChunkEngine {
         headers: this.dataOffset ? { Range: `bytes=${this.dataOffset}-` } : {},
         credentials: 'omit',
         redirect: 'follow',
+        referrerPolicy: 'no-referrer',
         signal: controller.signal,
       });
       if (!res.ok || !res.body) {

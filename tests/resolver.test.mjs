@@ -218,7 +218,7 @@ test('resolveLink Pixeldrain direct: info + range probe validate, name/size surf
 });
 
 for (const [code, pattern] of [
-  ['hotlink_detected', /hotlink protection.*hotlink_detected/],
+  ['hotlink_detected', /cross-site embedding blocked.*hotlink_detected/],
   ['file_rate_limited_captcha_required', /file rate limit.*file_rate_limited_captcha_required/],
   ['ip_download_limited_captcha_required', /per-IP daily limit.*ip_download_limited_captcha_required/],
 ]) {
@@ -235,7 +235,7 @@ for (const [code, pattern] of [
       () => resolveLink('https://pixeldrain.dev/api/file/drEDMf8v', { fetchImpl, log: (m) => logs.push(m) }),
       (err) => {
         assert.match(err.message, pattern);
-        assert.match(err.message, /add your proxy URL \+ token in Settings/);
+        assert.match(err.message, /add your proxy URL \+ token in Settings/i);
         assert.doesNotMatch(err.message, /premium-required/);
         assert.equal(err.status, 403);
         assert.equal(err.code, code);
@@ -282,7 +282,7 @@ test('resolveLink unknown URL 403 JSON: short-circuits, snippet logged, no ladde
   };
   await assert.rejects(
     () => resolveLink('https://cdn.example.com/get?id=9', { fetchImpl, log: (m) => logs.push(m) }),
-    /hotlink protection/,
+    /cross-site embedding blocked/,
   );
   assert.ok(logs.some((l) => l.includes('extractor-ladder: skipped')));
   assert.ok(!logs.some((l) => l.includes('og-video')));
@@ -338,5 +338,64 @@ test('describeHttpError: generic 403 JSON keeps snippet, redacts tokens', async 
   assert.equal(d.code, null);
   assert.match(d.reason, /HTTP 403/);
   assert.ok(!d.reason.includes('sekret123'));
-  assert.match(d.nextAction, /add your proxy URL \+ token in Settings/);
+  assert.match(d.nextAction, /add your proxy URL \+ token in Settings/i);
+});
+
+// v1.0.2 regression: Surya's phone path — Worker (old) returned the ddl
+// .mkv.zip as type:'file' with application/x-zip; frontend must zip-probe it
+// through the proxy and return type:'zip', never file-to-demuxer.
+test('proxy-file zip candidate is zip-probed via proxy -> type zip (v1.0.2)', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const { execFileSync } = await import('node:child_process');
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const file = path.join(root, 'tests', 'media', 'test-deflate-dd.mkv.zip');
+  if (!fs.existsSync(file)) execFileSync('python3', ['tests/gen-zip-fixtures.py'], { cwd: root });
+  const data = fs.readFileSync(file);
+  const ddl = 'https://ddl2.example/tok/12.Strong.2018.mkv.zip';
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    calls.push(String(url));
+    if (String(url).startsWith('https://worker.example.com/resolve')) {
+      return new Response(JSON.stringify({
+        type: 'file', url: ddl, filename: '12.Strong.2018.mkv.zip',
+        contentType: 'application/x-zip', via: 'direct-sniff', attempts: [],
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    assert.ok(String(url).startsWith('https://worker.example.com/proxy?url='),
+      `zip probe must route via proxy, got ${url}`);
+    const m = /bytes=(\d+)-(\d*)/.exec(init.headers?.Range || '');
+    assert.ok(m, 'zip probe must be a range request');
+    const start = Number(m[1]);
+    const end = m[2] === '' ? data.length - 1 : Math.min(Number(m[2]), data.length - 1);
+    return new Response(data.subarray(start, end + 1), {
+      status: 206,
+      headers: {
+        'content-type': 'application/x-zip',
+        'content-disposition': 'attachment',
+        'content-range': `bytes ${start}-${end}/${data.length}`,
+      },
+    });
+  };
+  const logs = [];
+  const result = await resolveLink(ddl, {
+    proxyBase: 'https://worker.example.com', token: 'tok', fetchImpl,
+    log: (m) => logs.push(m),
+  });
+  assert.equal(result.type, 'zip');
+  assert.equal(result.zip.method, 8);
+  assert.equal(result.zip.innerFilename, 'test-h264-eac3-ass.mkv');
+  assert.ok(result.zip.innerSize > 0);
+  assert.match(logs.join('\n'), /zip-guard/);
+});
+
+test('ensureZipResolved leaves plain media untouched, catches .zip name', async () => {
+  const { ensureZipResolved, looksLikeZipCandidate } = await import('../js/resolver.js');
+  assert.equal(looksLikeZipCandidate({ type: 'file', url: 'https://x/movie.mkv', filename: 'movie.mkv' }), false);
+  assert.equal(looksLikeZipCandidate({ type: 'file', url: 'https://x/movie.mkv.zip', filename: 'movie.mkv.zip' }), true);
+  assert.equal(looksLikeZipCandidate({ type: 'file', url: 'https://x/dl', contentType: 'application/x-zip-compressed' }), true);
+  assert.equal(looksLikeZipCandidate({ type: 'zip', url: 'https://x/movie.mkv.zip' }), false);
+  const plain = { type: 'file', url: 'https://x/movie.mkv', filename: 'movie.mkv' };
+  assert.equal(await ensureZipResolved(plain, { fetchImpl: async () => { throw new Error('no fetch'); } }), plain);
 });

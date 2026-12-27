@@ -73,10 +73,10 @@ const MEDIA_URL = /\.(mp4|mkv|webm|mov|m4v|avi|m3u8|mpd)(?:[?#]|$)/i;
 // Each rule: test(ev, text) -> confidence 0..1 or 0 for no match.
 const RULES = [
   {
-    reason: 'Pixeldrain hotlink protection (403 hotlink_detected)',
+    reason: 'Pixeldrain cross-site embedding blocked (403 hotlink_detected)',
     pattern: /hotlink_detected/i,
     test: (ev, text) => (/hotlink_detected/i.test(text) ? 0.98 : 0),
-    nextAction: 'Pixeldrain only allows hotlinking on premium accounts, so it refused your IP/session. Retry via the LinkStream proxy (different IP) — if no proxy is set, add the proxy URL + token in Settings and retry — or open the Pixeldrain viewer page in your browser and play/download from there.',
+    nextAction: 'Add the proxy URL + token in Settings if not set. Free Pixeldrain files block cross-site browser embedding (Sec-Fetch-Site: cross-site — always sent, cannot be removed); the viewer page plays because it is same-origin, no captcha involved. Route via the LinkStream proxy (server-side fetch, no Sec-Fetch headers); if the proxy also 403s, Cloudflare egress is ASN-flagged — use another mirror/ddl link.',
   },
   {
     reason: 'Pixeldrain file rate limit — captcha required (file_rate_limited_captcha_required)',

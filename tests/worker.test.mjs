@@ -103,7 +103,7 @@ test('proxy rejects SSRF targets without fetching', async () => {
   } finally { restore(); }
 });
 
-test('proxy forwards Range/Referer/UA and streams 206 with CORS/CORP', async () => {
+test('proxy forwards Range/UA, clean headers (no Referer), streams 206 with CORS/CORP', async () => {
   const { calls, restore } = mockFetch(async () => new Response('partial-bytes', {
     status: 206,
     headers: {
@@ -123,7 +123,8 @@ test('proxy forwards Range/Referer/UA and streams 206 with CORS/CORP', async () 
     assert.equal(await res.text(), 'partial-bytes');
     assert.equal(calls.length, 1);
     assert.equal(calls[0].init.headers.Range, 'bytes=100-112');
-    assert.equal(calls[0].init.headers.Referer, 'https://cdn.example.com/');
+    assert.equal(calls[0].init.headers.Referer, undefined);
+    assert.equal(res.headers.get('x-linkstream-upstream-variant'), 'clean');
     assert.match(calls[0].init.headers['User-Agent'], /Mozilla/);
     assert.equal(res.headers.get('content-range'), 'bytes 100-112/1000');
     assert.equal(res.headers.get('access-control-allow-origin'), '*');
@@ -278,6 +279,9 @@ test('resolve zip: deflate+descriptor archive returns type zip, never page-parse
       status: 206,
       headers: {
         'content-type': 'application/x-zip',
+        // Exact v1.0.1 miss: ddl serves attachment disposition, which used
+        // to make isMediaResponse() win over the zip check -> type:'file'.
+        'content-disposition': 'attachment',
         'content-range': `bytes ${start}-${end}/${data.length}`,
         'accept-ranges': 'bytes',
       },
@@ -306,8 +310,76 @@ test('resolve pixeldrain /api/file/ 403 JSON: httpError short-circuit, no ladder
     assert.equal(res.status, 200);
     const body = await res.json();
     assert.equal(body.httpError.code, 'hotlink_detected');
-    assert.match(body.httpError.reason, /hotlink protection/);
+    assert.match(body.httpError.reason, /cross-site embedding blocked/);
     assert.ok(!body.attempts.some((a) => a.technique === 'generic-media-regex'));
     assert.ok(!body.walls.some((w) => w.type === 'premium-required'));
+  } finally { restore(); }
+});
+
+test('resolve zip: octet-stream + attachment + PK magic, media filename -> type zip', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const data = fs.readFileSync(path.join(root, 'tests', 'media', 'test-deflate-dd.mkv.zip'));
+  const { restore } = mockFetch(async (url, init = {}) => {
+    const m = /bytes=(\d+)-(\d*)/.exec(init.headers?.Range || '');
+    const start = m ? Number(m[1]) : 0;
+    const end = m && m[2] !== '' ? Math.min(Number(m[2]), data.length - 1) : data.length - 1;
+    return new Response(data.subarray(start, end + 1), {
+      status: 206,
+      headers: {
+        'content-type': 'application/octet-stream',
+        'content-disposition': 'attachment; filename="movie.mkv"',
+        'content-range': `bytes ${start}-${end}/${data.length}`,
+      },
+    });
+  });
+  try {
+    const res = await worker.fetch(
+      new Request('https://w.example/resolve?url=' + encodeURIComponent('https://ddl.example/tok/movie.mkv'), { headers: { 'X-LinkStream-Token': ENV.LINKSTREAM_TOKEN } }), ENV);
+    const body = await res.json();
+    assert.equal(body.type, 'zip');
+    assert.equal(body.zip.innerFilename, 'test-h264-eac3-ass.mkv');
+  } finally { restore(); }
+});
+
+test('proxy upstream headers clean: no sec-fetch/origin/referer (Pixeldrain hygiene)', async () => {
+  const { calls, restore } = mockFetch(async () => new Response('x', {
+    status: 206, headers: { 'content-type': 'video/x-matroska', 'content-range': 'bytes 0-0/100' },
+  }));
+  try {
+    const res = await worker.fetch(new Request(
+      'https://w.example/proxy?url=' + encodeURIComponent('https://pixeldrain.dev/api/file/abc'),
+      { headers: { 'X-LinkStream-Token': ENV.LINKSTREAM_TOKEN, Range: 'bytes=0-0', Referer: 'https://suryaxcristiano7.github.io/', Origin: 'https://suryaxcristiano7.github.io', 'Sec-Fetch-Site': 'cross-site' } }), ENV);
+    assert.equal(res.status, 206);
+    assert.equal(res.headers.get('x-linkstream-upstream-variant'), 'clean');
+    const sent = Object.keys(calls[0].init.headers).map((k) => k.toLowerCase());
+    assert.ok(!sent.some((k) => k.startsWith('sec-fetch-')), sent.join(','));
+    assert.ok(!sent.includes('origin') && !sent.includes('referer'), sent.join(','));
+  } finally { restore(); }
+});
+
+test('pixeldrain 403: header variants tried and logged before wall', async () => {
+  const { calls, restore } = mockFetch(async () => new Response(
+    JSON.stringify({ success: false, value: 'hotlink_detected', message: 'hotlinking not allowed' }),
+    { status: 403, headers: { 'content-type': 'application/json' } }));
+  try {
+    const res = await worker.fetch(new Request(
+      'https://w.example/resolve?url=' + encodeURIComponent('https://pixeldrain.dev/u/abc123'),
+      { headers: { 'X-LinkStream-Token': ENV.LINKSTREAM_TOKEN } }), ENV);
+    const body = await res.json();
+    const details = (body.attempts || []).map((a) => a.detail).join('\n');
+    assert.match(details, /clean server fetch.*403/);
+    assert.match(details, /variant mobile-ua-clean -> HTTP 403/);
+    assert.match(details, /variant desktop-ua-same-origin-referer -> HTTP 403/);
+    assert.match(details, /ASN\/IP is likely flagged/);
+    assert.ok(calls.length >= 3, 'clean + 2 variants');
+    for (const c of calls) {
+      const sent = Object.keys(c.init.headers).map((k) => k.toLowerCase());
+      assert.ok(!sent.some((k) => k.startsWith('sec-fetch-') || k === 'origin'), sent.join(','));
+    }
+    assert.match(body.httpError?.reason || '', /cross-site embedding blocked/);
+    assert.doesNotMatch(body.httpError?.nextAction || '', /captcha/i);
   } finally { restore(); }
 });

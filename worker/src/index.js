@@ -336,8 +336,13 @@ export function describeHttpError({ status = 0, contentType = '', body = '', url
   if (/hotlink_detected/i.test(text)) {
     return {
       code: 'hotlink_detected',
-      reason: `Pixeldrain hotlink protection (HTTP ${status} hotlink_detected): Pixeldrain only allows hotlinking/direct embedding for premium accounts, so it refused this request from your IP/session. Body: ${snippet}`,
-      nextAction: proxyHint,
+      // Proven by header bisection (2026-12-28): the trigger is
+      // Sec-Fetch-Site: cross-site, which browsers always send on
+      // cross-origin fetch/<video> and cannot be removed (forbidden
+      // header). Viewer page is same-origin, so it plays there; no
+      // captcha is involved. Server-side fetch sends no Sec-Fetch-*.
+      reason: `Pixeldrain cross-site embedding blocked (HTTP ${status} hotlink_detected): free Pixeldrain files refuse cross-site browser requests (Sec-Fetch-Site: cross-site, which the browser always sends from this site and cannot be removed). The Pixeldrain viewer page itself is same-origin, so it plays there — no captcha involved. Body: ${snippet}`,
+      nextAction: (proxyConfigured ? '' : 'Add your proxy URL + token in Settings and retry. ') + 'Route through the LinkStream proxy: the Worker fetches server-side with no Sec-Fetch/Origin/Referer headers. If the proxy route also returns hotlink_detected, Cloudflare egress is ASN/IP-flagged by Pixeldrain — then use another mirror/ddl link for this file (a non-Cloudflare server fetch, e.g. the planned Oracle VPS, passes). Do not retry direct: browser cross-site playback of free Pixeldrain files is blocked by design.',
     };
   }
   if (/file_rate_limited_captcha_required/i.test(text)) {
@@ -1077,12 +1082,22 @@ async function fetchManual(rawUrl, options = {}) {
     hops = null,
     maxRedirects = 5,
     timeoutMs = 20000,
+    allowReferer = false,
   } = options;
   let current = validateTargetUrl(rawUrl).toString();
   let currentMethod = method.toUpperCase();
   let currentBody = body;
   for (let hop = 0; ; hop++) {
-    const finalHeaders = { ...headers };
+    // Header hygiene (proven 2026-12-28): Pixeldrain 403 hotlink_detected
+    // triggers on Sec-Fetch-Site: cross-site. Server fetches must send NO
+    // Sec-Fetch-*/Origin, and Referer only on explicit variant retries.
+    const finalHeaders = {};
+    for (const [k, v] of Object.entries(headers)) {
+      const lk = k.toLowerCase();
+      if (lk.startsWith('sec-fetch-') || lk === 'origin') continue;
+      if (lk === 'referer' && !allowReferer) continue;
+      finalHeaders[k] = v;
+    }
     if (jar) {
       const cookie = jar.headerFor(current);
       if (cookie && !finalHeaders.Cookie) finalHeaders.Cookie = cookie;
@@ -1157,6 +1172,10 @@ function filenameFromDispositionOrUrl(url, disposition) {
 function isMediaResponse(response, url) {
   const ct = (response.headers.get('content-type') || '').toLowerCase();
   const disposition = response.headers.get('content-disposition') || '';
+  // ZIP wrapper is never media, even with Content-Disposition: attachment
+  // (the GDrive ddl family serves exactly that; v1.0.1 returned it as
+  // type:'file' and the player choked on archive bytes).
+  if (isZipContentType(ct) || looksLikeZipUrl(url, disposition)) return false;
   if (/attachment/i.test(disposition)) return true;
   if (/^(video|audio)\//.test(ct)) return true;
   if (/mpegurl|dash\+xml|octet-stream|x-matroska|mp4|webm/.test(ct)) return true;
@@ -1182,6 +1201,7 @@ async function probeCandidate(candidate, { pageUrl, jar, attempts }) {
           headers,
           jar,
           timeoutMs: 12000,
+          allowReferer: Boolean(variant.referer),
         });
         const ct = response.headers.get('content-type') || '';
         const disposition = response.headers.get('content-disposition') || '';
@@ -1202,11 +1222,13 @@ async function probeCandidate(candidate, { pageUrl, jar, attempts }) {
           try { await response.body?.cancel(); } catch { /* ignore */ }
         }
         const okStatus = response.status === 200 || response.status === 206;
-        const okType =
+        const zipLike = isZipContentType(ct) || looksLikeZipUrl(finalUrl, disposition);
+        if (zipLike) { candidate.zipLike = true; candidate.contentType = ct || null; }
+        const okType = !zipLike && (
           /^(video|audio)\//i.test(ct) ||
           /mpegurl|dash\+xml|octet-stream|x-matroska/i.test(ct) ||
           /attachment/i.test(disposition) ||
-          ((ct === '' || /text\/plain/i.test(ct)) && Boolean(mediaKind(candidate.url)));
+          ((ct === '' || /text\/plain/i.test(ct)) && Boolean(mediaKind(candidate.url))));
         lastDetail = `${variant.name} ${mode} -> HTTP ${response.status} ${ct || 'no content-type'}${size ? ` size ${size}` : ''}${rangeSupported ? ' range-ok' : ''}${errorSnippet ? ` body: ${errorSnippet}` : ''}`;
         if (okStatus && okType) {
           attempts.push({
@@ -1348,6 +1370,18 @@ async function probeZipWorker(url, { jar, attempts }) {
   return { method, innerFilename, innerSize, compressedSize, dataOffset, outerSize, entryCount };
 }
 
+// PK\x03\x04 magic check for archive bodies hiding behind octet-stream /
+// attachment with a media-looking filename (no .zip suffix to sniff).
+async function hasZipMagic(url, contentType, disposition, jar) {
+  const ct = String(contentType || '').toLowerCase();
+  if (/^(video|audio)\//.test(ct) || /mpegurl|dash\+xml/.test(ct)) return false;
+  if (!/octet-stream/.test(ct) && !/attachment/i.test(disposition || '')) return false;
+  try {
+    const { bytes } = await fetchRangeBytesWorker(url, 0, 3, jar);
+    return bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04;
+  } catch { return false; }
+}
+
 async function resolvePage(rawUrl, options = {}) {
   const {
     jar = new CookieJar(),
@@ -1390,7 +1424,7 @@ async function resolvePage(rawUrl, options = {}) {
       for (const [k, v] of Object.entries(fields)) u.searchParams.set(k, String(v));
       ({ response, finalUrl } = await fetchManual(u.toString(), {
         headers: { 'User-Agent': DESKTOP_UA, Referer: inputUrl, Accept: 'text/html,application/xhtml+xml,*/*' },
-        jar, hops,
+        jar, hops, allowReferer: true,
       }));
     } else {
       ({ response, finalUrl } = await fetchManual(action, {
@@ -1402,7 +1436,7 @@ async function resolvePage(rawUrl, options = {}) {
           'Content-Type': 'application/x-www-form-urlencoded',
         },
         body: new URLSearchParams(Object.entries(fields).map(([k, v]) => [k, String(v)])).toString(),
-        jar, hops,
+        jar, hops, allowReferer: true,
       }));
     }
   } else {
@@ -1446,8 +1480,47 @@ async function resolvePage(rawUrl, options = {}) {
     attempts.push({ technique: 'redirect-chain', outcome: 'none', detail: `no redirects; final ${redactUrl(finalUrl)}` });
   }
 
+  // Known-host (Pixeldrain) 403: try header variants, logging each, before
+  // declaring a wall. Clean server fetch (no Sec-Fetch/Origin/Referer) is
+  // the default above; variants prove whether UA/referer matter vs ASN flag.
+  if (known?.pixeldrainId && response.status === 403) {
+    attempts.push({ technique: 'known-pixeldrain-probe', outcome: 'wall', detail: 'clean server fetch (desktop UA, no Sec-Fetch/Origin/Referer) -> HTTP 403' });
+    const variants = [
+      { name: 'mobile-ua-clean', headers: { 'User-Agent': MOBILE_UA, Range: 'bytes=0-0', Accept: '*/*' }, allowReferer: false },
+      { name: 'desktop-ua-same-origin-referer', headers: { 'User-Agent': DESKTOP_UA, Range: 'bytes=0-0', Accept: '*/*', Referer: `${new URL(effectiveUrl).origin}/` }, allowReferer: true },
+    ];
+    for (const v of variants) {
+      try { await response.body?.cancel(); } catch { /* ignore */ }
+      const r = await fetchManual(effectiveUrl, { headers: v.headers, jar, hops, allowReferer: v.allowReferer });
+      attempts.push({ technique: 'known-pixeldrain-probe', outcome: r.response.ok ? 'found' : 'wall', detail: `variant ${v.name} -> HTTP ${r.response.status}` });
+      response = r.response; finalUrl = r.finalUrl;
+      if (response.ok) break;
+    }
+    if (!response.ok) {
+      attempts.push({ technique: 'known-pixeldrain-probe', outcome: 'wall', detail: 'all header variants 403 — not a header signal; Cloudflare egress ASN/IP is likely flagged by Pixeldrain' });
+    }
+  }
+
   let contentType = response.headers.get('content-type') || '';
   let disposition = response.headers.get('content-disposition') || '';
+  if (response.ok && (isZipContentType(contentType) || looksLikeZipUrl(finalUrl, disposition)
+      || await hasZipMagic(finalUrl, contentType, disposition, jar))) {
+    try { await response.body?.cancel(); } catch { /* ignore */ }
+    attempts.push({ technique: 'zip-stream', outcome: 'found', detail: `HTTP ${response.status} ${contentType} ZIP archive; probing entry headers (not parsing as page)` });
+    const zip = await probeZipWorker(finalUrl, { jar, attempts });
+    return {
+      type: 'zip',
+      url: finalUrl,
+      filename: zip.innerFilename,
+      ...(zip.innerSize ? { size: zip.innerSize } : {}),
+      zip,
+      via: 'zip-stream',
+      attempts,
+      hops,
+      subtitles: [],
+      candidates: [{ url: finalUrl, kind: 'file', score: 100, technique: 'zip-stream', techniques: ['zip-stream'], validated: true, filename: zip.innerFilename }],
+    };
+  }
   if (isMediaResponse(response, finalUrl) && response.status >= 200 && response.status < 300) {
     const sizeHeader = response.headers.get('content-range')?.match(/\/(\d+)$/)?.[1]
       || response.headers.get('content-length');
@@ -1476,23 +1549,6 @@ async function resolvePage(rawUrl, options = {}) {
     detail: `probe -> HTTP ${response.status} ${contentType || 'no content-type'}${response.headers.get('content-range') ? ` content-range ${response.headers.get('content-range')}` : ''}${response.headers.get('accept-ranges') ? ` accept-ranges ${response.headers.get('accept-ranges')}` : ''} is not media`,
   });
 
-  if (response.ok && (isZipContentType(contentType) || looksLikeZipUrl(finalUrl, disposition))) {
-    try { await response.body?.cancel(); } catch { /* ignore */ }
-    attempts.push({ technique: 'zip-stream', outcome: 'found', detail: `HTTP ${response.status} ${contentType} ZIP archive; probing entry headers (not parsing as page)` });
-    const zip = await probeZipWorker(finalUrl, { jar, attempts });
-    return {
-      type: 'zip',
-      url: finalUrl,
-      filename: zip.innerFilename,
-      ...(zip.innerSize ? { size: zip.innerSize } : {}),
-      zip,
-      via: 'zip-stream',
-      attempts,
-      hops,
-      subtitles: [],
-      candidates: [{ url: finalUrl, kind: 'file', score: 100, technique: 'zip-stream', techniques: ['zip-stream'], validated: true, filename: zip.innerFilename }],
-    };
-  }
   if (response.ok && (/^(image|font)\//i.test(contentType) || /application\/(x-rar|x-7z|x-tar|gzip|x-bzip2|pdf)/i.test(contentType))) {
     const declared = Number(response.headers.get('content-length'));
     try { await response.body?.cancel(); } catch { /* ignore */ }
@@ -1634,7 +1690,7 @@ async function resolvePage(rawUrl, options = {}) {
             Accept: 'application/json,text/html,*/*',
             'X-Requested-With': 'XMLHttpRequest',
           },
-          jar, hops,
+          jar, hops, allowReferer: true,
         });
         const apiCt = apiRes.headers.get('content-type') || '';
         if (isMediaResponse(apiRes, apiFinal) && apiRes.status >= 200 && apiRes.status < 300) {
@@ -1921,7 +1977,6 @@ async function handleProxy(request, url, env) {
   }
   const headers = {
     'User-Agent': DESKTOP_UA,
-    Referer: referer,
     Accept: request.headers.get('accept') || '*/*',
   };
   const range = request.headers.get('range');
@@ -1929,13 +1984,27 @@ async function handleProxy(request, url, env) {
   const ifRange = request.headers.get('if-range');
   if (ifRange) headers['If-Range'] = ifRange;
   try {
-    const { response } = await fetchManual(targetUrl.toString(), {
+    // Clean server fetch first (no Sec-Fetch/Origin/Referer — Pixeldrain
+    // hotlink trigger); same-origin Referer variant only on 403.
+    let variant = 'clean';
+    let { response } = await fetchManual(targetUrl.toString(), {
       method: request.method,
       headers,
       jar: new CookieJar(),
       timeoutMs: 0, // never abort a streaming body
     });
-    const outHeaders = { ...CORS_HEADERS };
+    if (response.status === 403) {
+      try { await response.body?.cancel(); } catch { /* ignore */ }
+      variant = 'same-origin-referer';
+      ({ response } = await fetchManual(targetUrl.toString(), {
+        method: request.method,
+        headers: { ...headers, Referer: referer },
+        jar: new CookieJar(),
+        timeoutMs: 0,
+        allowReferer: true,
+      }));
+    }
+    const outHeaders = { ...CORS_HEADERS, 'x-linkstream-upstream-variant': variant };
     for (const name of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'content-disposition']) {
       const value = response.headers.get(name);
       if (value) outHeaders[name] = value;
@@ -1975,7 +2044,12 @@ async function handleHls(request, url, env) {
     } catch { /* ignore bad referer */ }
   }
   try {
-    const { response, finalUrl } = await fetchManual(target, { headers, jar: new CookieJar() });
+    const { Referer: _dropReferer, ...cleanHeaders } = headers;
+    let { response, finalUrl } = await fetchManual(target, { headers: cleanHeaders, jar: new CookieJar() });
+    if (response.status === 403 && headers.Referer) {
+      try { await response.body?.cancel(); } catch { /* ignore */ }
+      ({ response, finalUrl } = await fetchManual(target, { headers, jar: new CookieJar(), allowReferer: true }));
+    }
     if (!response.ok) {
       try { await response.body?.cancel(); } catch { /* ignore */ }
       const status = [401, 403, 404, 410, 429].includes(response.status) ? response.status : 502;

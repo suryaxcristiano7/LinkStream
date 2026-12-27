@@ -27,6 +27,13 @@ const scenarios = [
   { name: 'interact', eval: 'ls-eval-interact.js', expect: (s, r) => r.t3 > 6 && r.percent === '100.0%' },
   { name: 'zip-stored', eval: 'ls-eval-zip-stored.js', expect: (s, r) => s.percent === '100.0%' && s.videoTime > 1 && /zip-stored|stored: parallel/.test(r.logTail) },
   { name: 'zip-deflate', eval: 'ls-eval-zip-deflate.js', expect: (s, r) => s.percent === '100.0%' && s.videoTime > 1 && /zip-inflate|deflate/.test(r.logTail) },
+  { name: 'v102-tracks', eval: 'ls-eval-v102-tracks.js', expect: (s, r) =>
+      s.version === 'v1.0.2' && s.percent === '100.0%' && s.videoTime > 2 && !s.diagnosis &&
+      /zip-guard/.test(r.logTail) && /range-not-exposed|Content-Range total not readable/.test(r.logTail) &&
+      /Audio \(2\)/.test(s.audioBtn) && !s.audioBtnDisabled &&
+      /eac3/i.test(s.audioMenu) && /hin|hindi/i.test(s.audioMenu) &&
+      /ass/i.test(s.subsMenu) && /srt|subrip|utf8/i.test(s.subsMenu) && /Load subtitle file/.test(s.subsMenu) &&
+      /JASSUB \(libass WASM\) rendering/.test(r.logTail) && s.subsMenuOpen }, 
 ];
 
 let failures = 0;

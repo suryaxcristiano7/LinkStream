@@ -208,6 +208,8 @@ input[type="range"] { accent-color: var(--accent); }
   font-size: 0.85rem; font-weight: 650; padding: 10px 6px; white-space: nowrap; border-radius: 10px; cursor: pointer;
 }
 .ctl-btn:active { background: var(--panel-strong); }
+.ctl-btn:disabled { opacity: 0.45; }
+.ctl-btn.has-tracks { color: var(--accent, #34d399); }
 .menu-anchor { position: relative; }
 .menu {
   position: absolute; right: 0; bottom: calc(100% + 8px); z-index: 20;

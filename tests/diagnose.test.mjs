@@ -173,18 +173,18 @@ test('416 range-not-satisfiable from chunk engine kind', () => {
 
 test('pixeldrain hotlink_detected diagnosis', () => {
   const r = diagnose([{ stage: 'probe', status: 403, bodySnippet: '{"success":false,"value":"hotlink_detected"}' }]);
-  assert.match(r[0].reason, /Pixeldrain hotlink/);
+  assert.match(r[0].reason, /Pixeldrain cross-site embedding blocked/);
 });
 test('pixeldrain rate-limit captcha diagnosis', () => {
   const r = diagnose([{ stage: 'chunk', status: 403, bodySnippet: '{"success":false,"value":"file_rate_limited_captcha_required"}' }]);
   assert.match(r[0].reason, /Pixeldrain file rate limit/);
-  assert.match(r[0].nextAction, /add the proxy URL \+ token in Settings/);
+  assert.match(r[0].nextAction, /add the proxy URL \+ token in Settings/i);
   const r2 = diagnose([{ stage: 'chunk', status: 403, detail: 'ip_download_limited_captcha_required' }]);
   assert.match(r2[0].reason, /Pixeldrain per-IP daily limit/);
   assert.match(r2[0].nextAction, /proxy URL \+ token in Settings/);
   const r3 = diagnose([{ stage: 'resolve', status: 'error', httpStatus: 403, bodySnippet: '{"value":"hotlink_detected"}', detail: 'HTTP 403' }]);
-  assert.match(r3[0].reason, /Pixeldrain hotlink/);
-  assert.match(r3[0].nextAction, /add the proxy URL \+ token in Settings/);
+  assert.match(r3[0].reason, /Pixeldrain cross-site embedding blocked/);
+  assert.match(r3[0].nextAction, /add the proxy URL \+ token in Settings/i);
 });
 test('hevc main10 codec-string diagnosis beats audio mention in info logs', () => {
   const r = diagnose([
