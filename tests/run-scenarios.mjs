@@ -17,6 +17,10 @@ if (!fs.existsSync(path.join(root, 'tests/media/test-seek.mkv'))) {
   const { execFileSync } = await import('node:child_process');
   execFileSync('python3', ['tests/gen-seek-fixture.py'], { cwd: root, stdio: 'inherit' });
 }
+if (!fs.existsSync(path.join(root, 'tests/media/test-multilang.mkv'))) {
+  const { execFileSync } = await import('node:child_process');
+  execFileSync('python3', ['tests/gen-multilang-fixture.py'], { cwd: root, stdio: 'inherit' });
+}
 if (!fs.existsSync(path.join(root, 'tests/media/test-growing.mkv.zip'))) {
   const { execFileSync } = await import('node:child_process');
   execFileSync('python3', ['tests/gen-growing-fixture.py'], { cwd: root, stdio: 'inherit' });
@@ -36,19 +40,19 @@ const scenarios = [
   { name: 'zip-stored', eval: 'ls-eval-zip-stored.js', expect: (s, r) => s.percent === '100.0%' && s.videoTime > 1 && /zip-stored|stored: parallel/.test(r.logTail) },
   { name: 'zip-deflate', eval: 'ls-eval-zip-deflate.js', expect: (s, r) => s.percent === '100.0%' && s.videoTime > 1 && /zip-inflate|deflate/.test(r.logTail) },
   { name: 'v102-tracks', eval: 'ls-eval-v102-tracks.js', expect: (s, r) =>
-      s.version === 'v1.0.4' && s.percent === '100.0%' && s.videoTime > 2 && !s.diagnosis &&
+      s.version === 'v1.0.5' && s.percent === '100.0%' && s.videoTime > 2 && !s.diagnosis &&
       /zip-guard/.test(r.logTail) && /range-not-exposed|Content-Range total not readable/.test(r.logTail) &&
-      /Audio \(2\)/.test(s.audioBtn) && !s.audioBtnDisabled &&
+      /Hindi|English/.test(s.audioBtn) && !s.audioBtnDisabled &&
       /eac3/i.test(s.audioMenu) && /hin|hindi/i.test(s.audioMenu) &&
       /ass/i.test(s.subsMenu) && /srt|subrip|utf8/i.test(s.subsMenu) && /Load subtitle file/.test(s.subsMenu) &&
       /JASSUB \(libass WASM\) rendering/.test(r.logTail) && s.subsMenuOpen },
   // v1.0.3: throttled deflate-zip (cues-at-end MKV) must reach first frame
   // + track menus while inflated <25% (v1.0.2 stalled on tail Cues read).
   { name: 'v103-growing', eval: 'ls-eval-v103-growing.js', expect: (s, r) =>
-      s.version === 'v1.0.4' && !s.diagnosis &&
+      s.version === 'v1.0.5' && !s.diagnosis &&
       s.logFirstFrameInflated != null && s.logFirstFrameInflated < 25 &&
       s.logTracksInflated != null && s.logTracksInflated < 25 &&
-      /Audio \(2\)/.test(s.firstFrameAudioBtn || '') &&
+      /Hindi|English/.test(s.firstFrameAudioBtn || '') &&
       /eac3/i.test(s.audioMenu) && /hin|hindi/i.test(s.audioMenu) &&
       s.afterAudioSwitchTime > 0 && !s.afterAudioSwitchPaused &&
       /ass/i.test(s.subsMenu) && /srt|subrip|utf8/i.test(s.subsMenu) &&
@@ -57,20 +61,38 @@ const scenarios = [
   // v1.0.4: direct-file seek-ahead — target chunks fetched first, middle
   // skipped, playback at target before download completes.
   { name: 'v104-seek-direct', eval: 'ls-eval-v104-seek-direct.js', expect: (s, r) =>
-      s.version === 'v1.0.4' && !s.diagnosis && s.hasSeekPriorityLog && !s.hasError4Diag &&
+      s.version === 'v1.0.5' && !s.diagnosis && s.hasSeekPriorityLog && !s.hasError4Diag &&
       s.videoTime > 65 && s.videoTimeAfter > s.videoTime &&
       s.targetChunkRequested && s.middleBeforeTarget === 0 &&
       parseFloat(s.percentAtTargetPlay) < 100 },
   // v1.0.4: deflate seek beyond frontier queues (no error 4), seek-back
   // cancels, re-queue auto-jumps when inflation reaches the target.
   { name: 'v104-seek-deflate', eval: 'ls-eval-v104-seek-deflate.js', expect: (s, r) =>
-      s.version === 'v1.0.4' && !s.diagnosis && !s.queuedDiagnosis && !s.hasError4Diag &&
+      s.version === 'v1.0.5' && !s.diagnosis && !s.queuedDiagnosis && !s.hasError4Diag &&
       /Seeking to 0:40/.test(s.queuedStatus || '') &&
       s.hasQueuedLog && s.hasCancelLog && s.hasDoneLog &&
       s.videoTime > 35 && s.videoTimeAfter > s.videoTime },
   { name: 'v104-seek-queue', eval: 'ls-eval-v104-seek-queue-shot.js', expect: (s, r) =>
-      s.version === 'v1.0.4' && !s.diagnosis &&
+      s.version === 'v1.0.5' && !s.diagnosis &&
       /Seeking to 0:40 — inflating/.test(s.stageStatus || '') && !s.paused },
+  // v1.0.5: multi-language switch (hi/en/ta/te, identical site-tag titles),
+  // full language names everywhere, position preserved, A/V sync on seek.
+  { name: 'v105-multilang', eval: 'ls-eval-v105-multilang.js', expect: (s, r) =>
+      s.version === 'v1.0.5' && !s.diagnosis &&
+      /Hindi/.test(s.audioBtnBefore || '') &&
+      /Hindi/.test(s.audioMenu) && /English/.test(s.audioMenu) &&
+      /Tamil/.test(s.audioMenu) && /Telugu/.test(s.audioMenu) &&
+      /Hindi/.test(s.selectedItem || '') &&
+      s.menuItemHeights.every(h => h >= 48) &&
+      s.foundTamilBtn && s.hasSwitchLog && s.hasSwitchedLog &&
+      /Tamil/.test(s.audioBtnAfter || '') &&
+      !s.pausedAfterSwitch &&
+      s.posAfterSwitch >= s.posBeforeSwitch - 1.5 &&
+      s.posAfterSwitch < s.posBeforeSwitch + 20 &&
+      s.posAfterSeek > 43 && !s.pausedAfterSeek &&
+      s.avSyncOk && s.hasAvSyncHoldLog &&
+      /English/.test(s.subsMenu) && /Hindi/.test(s.subsMenu) &&
+      /Tamil/.test(s.selectedAfter || '') && s.audioMenuOpenAfter && s.menuInViewport },
 ];
 
 let failures = 0;

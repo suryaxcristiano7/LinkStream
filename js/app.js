@@ -15,8 +15,9 @@
 
 import { ChunkEngine, redactUrl, hostOf, serializeBitmap } from './chunk-engine.js';
 import { ZipInflateEngine } from './zip-stream.js';
+import { languageName } from './languages.js';
 
-const APP_VERSION = 'v1.0.4';
+const APP_VERSION = 'v1.0.5';
 
 const $ = (id) => document.getElementById(id);
 const els = {
@@ -440,13 +441,45 @@ els.clearBtn.addEventListener('click', async () => {
 // Track chips + menus
 // ---------------------------------------------------------------------------
 
+function channelLabel(ch) {
+  return { 1: 'Mono', 2: 'Stereo', 6: '5.1', 8: '7.1' }[ch] || (ch ? `${ch}ch` : '');
+}
+/** Menu row for a track: full language name first (Hindi, not "hi"),
+ *  codec/layout/title as the small detail line. The raw track title is
+ *  often an identical site tag on every track ("HDHub4u.Ag") — it must
+ *  never lead, or all languages look the same (v1.0.5). */
+function trackMenuItem(t) {
+  const name = t.languageName || languageName(t.language, t.label);
+  const detail = [
+    t.codec ? String(t.codec).toUpperCase() : '',
+    channelLabel(t.channels),
+    t.label && t.label !== name && t.label !== t.language ? t.label : '',
+  ].filter(Boolean).join(' · ');
+  return { id: t.id, title: name, detail };
+}
+function selectedAudioTrack() {
+  const tracks = state.player?.tracks?.audio || [];
+  return tracks.find((t) => t.id === state.audioTrackId)
+    || tracks.find((t) => t.id === state.player?.selectedAudioId)
+    || tracks[0] || null;
+}
+
 function renderTrackChips(tracks, mode) {
-  // Audio/Subs buttons: always visible in the control row; label carries
-  // track count as soon as tracks are known, disabled only when none.
+  // Audio button IS the language switch: it shows the current language
+  // ("Hindi ▾") so multi-language videos are obvious and tappable.
   const nAudio = tracks?.audio?.length || 0;
   const nSubs = tracks?.subtitle?.length || 0;
-  els.audioBtn.textContent = nAudio ? `Audio (${nAudio})` : 'Audio';
-  els.subsBtn.textContent = nSubs ? `Subs (${nSubs})` : 'Subs';
+  const cur = selectedAudioTrack();
+  const curName = cur ? (cur.languageName || languageName(cur.language, cur.label)) : '';
+  els.audioBtn.textContent = nAudio ? `${curName} ▾` : 'Audio';
+  els.audioBtn.setAttribute('aria-label', nAudio
+    ? `Audio language: ${curName}. Tap to switch language (${nAudio} available)`
+    : 'Audio language');
+  els.audioBtn.title = nAudio ? `Audio: ${curName} — tap to switch` : 'Audio';
+  const curSub = (tracks?.subtitle || []).find((t) => t.id === state.subtitleTrackId);
+  els.subsBtn.textContent = curSub
+    ? `${curSub.languageName || languageName(curSub.language, curSub.label)} ▾`
+    : (nSubs ? `Subs (${nSubs})` : 'Subs');
   els.audioBtn.disabled = !nAudio;
   els.audioBtn.classList.toggle('has-tracks', nAudio > 0);
   els.subsBtn.classList.toggle('has-tracks', nSubs > 0);
@@ -461,13 +494,23 @@ function renderTrackChips(tracks, mode) {
   if (!tracks) return;
   for (const v of tracks.video || []) add(`Video ${v.codec || ''}${v.label ? ` · ${v.label}` : ''}`.trim());
   for (const a of tracks.audio || []) {
-    add(`Audio ${a.codec || ''}${a.language ? ` · ${a.language}` : ''}${a.channels ? ` · ${a.channels}ch` : ''}`.trim());
+    const name = a.languageName || languageName(a.language, a.label);
+    add(`Audio · ${name}${a.codec ? ` · ${String(a.codec).toUpperCase()}` : ''}${a.channels ? ` · ${channelLabel(a.channels)}` : ''}${cur && a.id === cur.id ? ' ✓' : ''}`);
   }
-  for (const s of tracks.subtitle || []) add(`Subs ${s.codec || ''}${s.language ? ` · ${s.language}` : ''}`.trim(), true);
+  for (const s of tracks.subtitle || []) {
+    const name = s.languageName || languageName(s.language, s.label);
+    add(`Subs · ${name}${s.codec ? ` · ${String(s.codec).toUpperCase()}` : ''}`, true);
+  }
 }
 
-function buildMenu(menuEl, items, selectedId, onPick, emptyNote) {
+function buildMenu(menuEl, items, selectedId, onPick, emptyNote, header = '') {
   menuEl.innerHTML = '';
+  if (header) {
+    const h = document.createElement('div');
+    h.className = 'menu-header';
+    h.textContent = header;
+    menuEl.appendChild(h);
+  }
   if (!items.length) {
     const div = document.createElement('div');
     div.className = 'menu-note';
@@ -478,9 +521,25 @@ function buildMenu(menuEl, items, selectedId, onPick, emptyNote) {
   for (const item of items) {
     const btn = document.createElement('button');
     btn.type = 'button';
-    btn.setAttribute('role', 'menuitem');
+    btn.setAttribute('role', 'menuitemradio');
+    btn.setAttribute('aria-checked', item.id === selectedId ? 'true' : 'false');
     btn.className = item.id === selectedId ? 'selected' : '';
-    btn.textContent = `${item.id === selectedId ? '● ' : ''}${item.label}`;
+    const check = document.createElement('span');
+    check.className = 'menu-check';
+    check.textContent = item.id === selectedId ? '✓' : '';
+    const body = document.createElement('span');
+    body.className = 'menu-item-body';
+    const title = document.createElement('span');
+    title.className = 'menu-item-title';
+    title.textContent = item.title ?? item.label ?? '';
+    body.appendChild(title);
+    if (item.detail) {
+      const detail = document.createElement('span');
+      detail.className = 'menu-item-detail';
+      detail.textContent = item.detail;
+      body.appendChild(detail);
+    }
+    btn.append(check, body);
     btn.addEventListener('click', () => { menuEl.hidden = true; onPick(item.id); });
     menuEl.appendChild(btn);
   }
@@ -509,17 +568,30 @@ els.speedBtn.addEventListener('click', () => {
   toggleMenu(els.speedMenu);
 });
 
-function trackLabel(t) {
-  const parts = [t.label, t.language, t.codec, t.channels ? `${t.channels}ch` : ''].filter(Boolean);
-  return [...new Set(parts)].join(' · ') || `Track ${t.id}`;
-}
 els.audioBtn.addEventListener('click', () => {
   const tracks = state.player?.tracks?.audio || [];
-  buildMenu(els.audioMenu, tracks.map((t) => ({ id: t.id, label: trackLabel(t) })), state.audioTrackId, (id) => {
+  const cur = selectedAudioTrack();
+  buildMenu(els.audioMenu, tracks.map(trackMenuItem), cur?.id ?? state.audioTrackId, async (id) => {
+    if (id === state.audioTrackId) return;
+    const prevId = state.audioTrackId;
+    const target = tracks.find((t) => t.id === id);
+    const name = target?.languageName || languageName(target?.language, target?.label);
     state.audioTrackId = id;
-    if (state.player) state.player.setAudioTrack(id);
-    addLog({ stage: 'decode', technique: 'audio-track', status: 'info', detail: `audio track → ${id}` });
-  }, state.mode === 'wasm' ? 'No audio tracks reported yet' : 'Track switching needs the WASM player');
+    els.audioBtn.disabled = true;
+    els.audioBtn.textContent = `${name} …`;
+    addLog({ stage: 'decode', technique: 'audio-track', status: 'info', detail: `switching audio language → ${name}…` });
+    try {
+      const res = await state.player.setAudioTrack(id);
+      addLog({ stage: 'decode', technique: 'audio-track', status: 'ok', detail: `audio language: ${name} (playing at ${fmtTime(res?.position ?? currentTime())}, position preserved)` });
+    } catch (err) {
+      state.audioTrackId = prevId;
+      addLog({ stage: 'decode', technique: 'audio-track', status: 'error', detail: `audio switch to ${name} failed: ${err.message} (previous language restored)` });
+    } finally {
+      els.audioBtn.disabled = false;
+      renderTrackChips(state.player?.tracks, state.player?.mode ? `mode: ${state.player.mode}` : '');
+    }
+  }, state.mode === 'wasm' ? 'No audio tracks reported yet' : 'Track switching needs the WASM player',
+  'Audio language');
   toggleMenu(els.audioMenu);
 });
 const subFileInput = document.createElement('input');
@@ -543,16 +615,18 @@ subFileInput.addEventListener('change', async () => {
 els.subsBtn.addEventListener('click', () => {
   const tracks = state.player?.tracks?.subtitle || [];
   const items = [
-    { id: null, label: 'Off' },
-    ...tracks.map((t) => ({ id: t.id, label: trackLabel(t) })),
-    { id: '__load_file__', label: 'Load subtitle file…' },
+    { id: null, title: 'Off' },
+    ...tracks.map(trackMenuItem),
+    { id: '__load_file__', title: 'Load subtitle file…' },
   ];
   buildMenu(els.subsMenu, items, state.subtitleTrackId, (id) => {
     if (id === '__load_file__') { subFileInput.click(); return; }
     state.subtitleTrackId = id;
     if (state.player) state.player.setSubtitleTrack(id);
-    addLog({ stage: 'subtitle', technique: 'subtitle-track', status: 'info', detail: `subtitles → ${id === null ? 'off' : id}` });
-  }, 'No subtitle tracks');
+    const sub = tracks.find((t) => t.id === id);
+    addLog({ stage: 'subtitle', technique: 'subtitle-track', status: 'info', detail: `subtitles → ${id === null ? 'off' : (sub?.languageName || languageName(sub?.language, sub?.label))}` });
+    renderTrackChips(state.player?.tracks, state.player?.mode ? `mode: ${state.player.mode}` : '');
+  }, 'No subtitle tracks', 'Subtitles');
   toggleMenu(els.subsMenu);
 });
 
@@ -729,9 +803,16 @@ function onPlayerState(ev) {
     addLog({ stage: 'decode', technique: 'seek-recovery', status: 'warn', detail: `seek to ${fmtTime(ev.target)} failed (${ev.error}) — playback recovered at ${fmtTime(ev.recoveredAt)}` });
   } else if (ev.type === 'time') refreshTimeUi();
   else if (ev.type === 'tracks') {
+    // Player is source of truth for selection (default = first track);
+    // syncing only-when-null desynced the menu checkmark from reality.
+    if (ev.selectedAudioId != null) state.audioTrackId = ev.selectedAudioId;
+    else if (state.player?.selectedAudioId != null) state.audioTrackId = state.player.selectedAudioId;
     renderTrackChips(state.player?.tracks, state.player?.mode ? `mode: ${state.player.mode}` : '');
-    const firstAudio = state.player?.tracks?.audio?.[0];
-    if (firstAudio && state.audioTrackId === null) state.audioTrackId = firstAudio.id;
+  } else if (ev.type === 'audio-track-changed') {
+    state.audioTrackId = ev.id;
+    renderTrackChips(state.player?.tracks, state.player?.mode ? `mode: ${state.player.mode}` : '');
+  } else if (ev.type === 'av-sync') {
+    addLog({ stage: 'decode', technique: 'av-sync', status: 'ok', detail: `video frame +${ev.videoFrameMs}ms, audio start +${ev.audioStartMs}ms (${ev.reason}) — audio after picture` });
   } else if (ev.type === 'mode') {
     addLog({ stage: 'decode', technique: 'player-ladder', status: 'info', detail: `player mode: ${ev.mode || state.player?.mode}` });
     renderTrackChips(state.player?.tracks, `mode: ${ev.mode || state.player?.mode}`);

@@ -216,18 +216,27 @@ input[type="range"] { accent-color: var(--accent); }
 .ctl-btn.has-tracks { color: var(--accent, #34d399); }
 .menu-anchor { position: relative; }
 .menu {
-  position: absolute; right: 0; bottom: calc(100% + 8px); z-index: 20;
-  min-width: 180px; max-height: 46vh; overflow: auto;
+  position: fixed; left: 12px; right: 12px;
+  bottom: calc(env(safe-area-inset-bottom, 0px) + 12px); z-index: 60;
+  max-height: 60dvh; overflow: auto;
   background: rgba(14, 18, 16, 0.96); border: 1px solid var(--border);
   border-radius: 16px; padding: 6px;
   box-shadow: 0 14px 40px rgba(0, 0, 0, 0.6);
 }
+.menu-header {
+  padding: 8px 12px 6px; color: var(--muted); font-size: 0.78rem;
+  font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase;
+}
 .menu button {
-  display: flex; width: 100%; text-align: left; gap: 8px; align-items: center;
+  display: flex; width: 100%; text-align: left; gap: 10px; align-items: center;
   appearance: none; border: 0; background: transparent; color: var(--text);
-  padding: 11px 12px; border-radius: 11px; font-size: 0.92rem; cursor: pointer;
+  padding: 10px 12px; min-height: 52px; border-radius: 11px; font-size: 0.98rem; cursor: pointer;
 }
 .menu button:active, .menu button.selected { background: var(--accent-dim); }
+.menu-check { width: 20px; flex: none; text-align: center; color: var(--accent); font-weight: 800; }
+.menu-item-body { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.menu-item-title { font-weight: 700; }
+.menu-item-detail { color: var(--muted); font-size: 0.8rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .menu .menu-note { padding: 10px 12px; color: var(--muted); font-size: 0.88rem; }
 
 /* Chunk panel */

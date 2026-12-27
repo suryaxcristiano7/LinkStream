@@ -23,5 +23,5 @@
   await sleep(2500);
   snap.seekTime = v?.currentTime;
   snap.beforeSeek = beforeSeek;
-  return { snap, logTail: (document.querySelector('#logBody')?.innerText || '').slice(-3500) };
+  return { snap, logTail: (document.querySelector('#logBody')?.innerText || '').slice(-12000) };
 })()

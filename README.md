@@ -106,8 +106,8 @@ work; page links that block CORS need the Worker.
 ## Tests
 
 ```bash
-node --test tests/*.test.mjs     # 112 unit/fixture tests
-CHROME_BIN=<chrome> node tests/run-scenarios.mjs  # 15 headless scenarios, zero console errors asserted
+node --test tests/*.test.mjs     # 117 unit/fixture tests
+CHROME_BIN=<chrome> node tests/run-scenarios.mjs  # 16 headless scenarios, zero console errors asserted
 node tests/server.mjs 8931       # local Range/CORS server + landing fixtures
 CHROME_BIN=<chrome> node tests/e2e.mjs http://127.0.0.1:8931/ <eval.js> <shot.png>
 ```
@@ -124,6 +124,43 @@ as a candidate with range support. Phone (POVA) playback is the real verdict
 and is not claimed here.
 
 ## Changelog
+
+### v1.0.5 (2026-12-28) — language switch, full language names, A/V sync on skip
+- Surya's v1.0.4 phone verdict: "No proper switch to change the language
+  for multi language videos. Also no detection of language names like
+  Hindi english tamil. While skip, sound loads earlier and plays before
+  video starts."
+- **Language names detected properly** (`js/languages.js`): ISO 639-1/2
+  codes map to full names everywhere — menus, chips, logs, subtitles
+  (hi/hin → Hindi, en/eng → English, ta/tam → Tamil, te/tel → Telugu,
+  plus Malayalam/Kannada/Bengali/Marathi/Gujarati/Punjabi/Odia/Assamese/
+  Urdu and common world languages; region suffixes and `und` handled).
+  A real language code always beats the track title — his R2 file tags
+  every track "HDHub4u.Ag", which previously led every menu row and made
+  all languages look identical ("HDHub4u.Ag · hi · aac").
+- **Proper language switch:** the control-row button shows the current
+  language ("Hindi ▾", tap to switch); the menu is a bottom sheet
+  (the anchored popover was clipped by the 16:9 stage with 4+
+  languages) with "Audio language" header, full-name rows ≥52 px,
+  codec/layout detail, and a ✓ on the current language. Selection state
+  syncs from the player (was desyncable), switching is awaited with
+  progress + success/failure log, position and play state are preserved
+  across the remux restart, and a failed switch restores the previous
+  language at the same position instead of silently doing nothing.
+- **A/V start sync on skip:** audio is held muted from seek/switch/load
+  until `requestVideoFrameCallback` reports the first presented video
+  frame at the target, then unmuted — sound can no longer play over a
+  black screen while the picture loads. Log evidence per transition:
+  `av-sync video-first-frame at +Xms` then `av-sync audio-start at +Yms`
+  (Y ≥ X asserted in tests). Applies to buffered seeks, remux-restart
+  seeks, direct seeks, audio switches, initial play, and WebCodecs
+  (gain held until first drawn frame).
+- Regressions: `v105-multilang` scenario (hi/en/ta/te AAC with identical
+  site-tag titles + eng/hin subs: menu names + ✓ + ≥48 px rows + fully
+  in viewport, Hindi → Tamil switch mid-playback with position
+  preserved, seek to 45 s with av-sync audio-start ≥ video-frame),
+  language-map unit tests, av-sync hold unit test. 117/117 unit,
+  16/16 scenarios, zero console errors.
 
 ### v1.0.4 (2026-12-28) — seek logic: jump to the part, skip the middle
 - Surya's spec: "if user skips to a part that's not downloaded yet,

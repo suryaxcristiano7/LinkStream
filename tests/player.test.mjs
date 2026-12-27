@@ -103,3 +103,51 @@ test('video error 4 suppressed during seek transition only', () => {
   assert.equal(states.filter((s) => s.type === 'error').length, 1);
   p.destroy();
 });
+
+test('av-sync: audio held muted until video frame presented (v1.0.5)', async () => {
+  const logs = [];
+  const states = [];
+  let frameCb = null;
+  const video = {
+    style: {}, paused: true, muted: false, volume: 1, readyState: 2, seeking: false,
+    currentTime: 41.9, error: null,
+    addEventListener() {}, removeEventListener() {},
+    requestVideoFrameCallback(cb) { frameCb = cb; },
+    async play() { this.paused = false; },
+    pause() { this.paused = true; },
+  };
+  const p = new WasmPlayer({ video, log: (m) => logs.push(m), onState: (s) => states.push(s) });
+  p.mode = 'mse-remux';
+  p._needsAvSync = true;
+  const playPromise = p.play();
+  // Audio must be muted while no frame has been presented yet.
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(video.muted, true, 'audio muted before first presented frame');
+  assert.equal(p._holdMuted, true);
+  // Present the frame at the seek target.
+  frameCb(performance.now(), { mediaTime: 42.0, presentedFrames: 7 });
+  await playPromise;
+  assert.equal(video.muted, false, 'audio unmuted after frame presented');
+  const sync = states.find((s) => s.type === 'av-sync');
+  assert.ok(sync, 'av-sync state emitted');
+  assert.ok(sync.audioStartMs >= sync.videoFrameMs,
+    `audio start ${sync.audioStartMs}ms must not precede video frame ${sync.videoFrameMs}ms`);
+  assert.ok(logs.some((l) => /av-sync hold/.test(l)));
+  assert.ok(logs.some((l) => /av-sync audio-start/.test(l)));
+  p.destroy();
+});
+
+test('setAudioTrack: unknown id throws, same id is a no-op (v1.0.5)', async () => {
+  const p = new WasmPlayer({ log: () => {}, onState: () => {} });
+  p.mode = 'mse-remux';
+  p.tracks.audio = [
+    { id: 2, codec: 'aac', language: 'hin', languageName: 'Hindi', canDecode: true },
+    { id: 4, codec: 'aac', language: 'tam', languageName: 'Tamil', canDecode: true },
+  ];
+  p._audioId = 2;
+  await assert.rejects(() => p.setAudioTrack(99), /not in track list/);
+  const res = await p.setAudioTrack(2);
+  assert.equal(res.unchanged, true);
+  assert.equal(res.languageName, 'Hindi');
+  p.destroy();
+});

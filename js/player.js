@@ -19,6 +19,8 @@
 // Libraries are VENDORED in ../vendor (exact versions, licenses in
 // vendor/licenses) so GitHub Pages serves everything same-origin: no CDN
 // dependency, no COEP cross-origin failures, works offline after first load.
+import { languageName } from './languages.js';
+
 const VENDOR = new URL('../vendor/', import.meta.url).href;
 const URLS = {
   mediabunny: `${VENDOR}mediabunny.min.mjs`,
@@ -243,6 +245,10 @@ export class WasmPlayer {
     this._seekTimer = null;
     this._seekQueue = null;       // deflate seek beyond frontier {target, wasPaused, timer}
     this._seekTransitionUntil = 0; // suppress video error 4 while remux restarts
+    this._holdMuted = false;      // A/V sync hold: audio muted until video frame presented
+    this._needsAvSync = true;     // next play() must gate audio on first presented frame
+    this._avSyncSeq = 0;
+    this._lastAvSync = null;      // {reason, videoFrameMs, audioStartMs} evidence
     this._onVideoError = () => {
       const code = this.video?.error?.code;
       // MSE remux restart at an unbuffered seek target replaces the
@@ -335,6 +341,105 @@ export class WasmPlayer {
     return this.video?.currentTime ?? 0;
   }
 
+  get selectedAudioId() { return this._audioId; }
+  get selectedSubtitleId() { return this._subtitleId; }
+
+  _emitTracks() {
+    this.onState({
+      type: 'tracks', tracks: this.tracks,
+      selectedAudioId: this._audioId, selectedSubtitleId: this._subtitleId,
+    });
+  }
+
+  // ---- A/V start sync (v1.0.5) -------------------------------------------
+  // Surya: "while skip, sound loads earlier and plays before video starts".
+  // MSE/direct audio+video share one <video> element, but the element can
+  // start audible playback while the video frame at the seek target has
+  // not been presented yet (black screen + sound). Hold audio muted until
+  // requestVideoFrameCallback reports a presented frame, then unmute —
+  // audio-start is therefore never before video-first-frame.
+  _applyMute() {
+    const muted = this._muted || this._holdMuted;
+    if (this.video) this.video.muted = muted;
+    if (this._gain) this._gain.gain.value = muted ? 0 : this._volume;
+  }
+
+  _waitPresentedFrame(timeoutMs = 8000) {
+    const v = this.video;
+    if (!v) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (info) => { if (!done) { done = true; clearTimeout(timer); resolve(info); } };
+      const timer = setTimeout(() => finish(null), timeoutMs);
+      if (typeof v.requestVideoFrameCallback === 'function') {
+        v.requestVideoFrameCallback((_now, meta) => finish({
+          mediaTime: meta?.mediaTime ?? v.currentTime,
+          presentedFrames: meta?.presentedFrames ?? null,
+        }));
+      } else {
+        // Fallback: canplay/playing + HAVE_FUTURE_DATA.
+        const check = () => { if (v.readyState >= 3 && !v.seeking) finish({ mediaTime: v.currentTime, presentedFrames: null }); };
+        v.addEventListener('playing', check);
+        v.addEventListener('canplay', check);
+        const iv = setInterval(() => { check(); if (done) clearInterval(iv); }, 100);
+        check();
+      }
+    });
+  }
+
+  /** Play with audio held until the first video frame is presented. */
+  async _playAvSync(reason) {
+    const seq = ++this._avSyncSeq;
+    const t0 = performance.now();
+    this._paused = false;
+    this._holdMuted = true;
+    this._applyMute();
+    this.log(`[player] av-sync hold (${reason}): audio muted until video frame presented`);
+    if (this.mode === 'webcodecs') {
+      this._ensureAudioCtx();
+      await this._audioCtx?.resume().catch(() => {});
+      // Wait until a frame has actually been drawn to canvas.
+      const deadline = Date.now() + 8000;
+      while (this._wc && this._wc.lastPresented < 0 && Date.now() < deadline && seq === this._avSyncSeq) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      if (seq !== this._avSyncSeq) return;
+      const videoFrameMs = Math.round(performance.now() - t0);
+      this.log(`[player] av-sync video-first-frame at +${videoFrameMs}ms (webcodecs lastPresented=${this._wc?.lastPresented?.toFixed?.(2) ?? '?'})`);
+      this._holdMuted = false;
+      this._needsAvSync = false;
+      this._applyMute();
+      const audioStartMs = Math.round(performance.now() - t0);
+      this.log(`[player] av-sync audio-start at +${audioStartMs}ms (after video frame, ${reason})`);
+      this._lastAvSync = { reason, videoFrameMs, audioStartMs };
+      this.onState({ type: 'av-sync', reason, videoFrameMs, audioStartMs });
+      return;
+    }
+    try { await this.video?.play(); }
+    catch (err) {
+      if (err?.name !== 'AbortError') {
+        this._holdMuted = false; this._applyMute();
+        throw err;
+      }
+      this.log(`[player] play() interrupted (${err.message}) — seek/pause transition, not an error`);
+    }
+    const frame = await this._waitPresentedFrame();
+    if (seq !== this._avSyncSeq) return; // superseded by newer seek/switch
+    const videoFrameMs = Math.round(performance.now() - t0);
+    if (frame) {
+      this.log(`[player] av-sync video-first-frame at +${videoFrameMs}ms mediaTime=${Number(frame.mediaTime).toFixed(2)} presentedFrames=${frame.presentedFrames ?? '?'}`);
+    } else {
+      this.log(`[player] av-sync WARNING no presented frame within 8s (${reason}) — unmuting anyway to avoid silent stall`);
+    }
+    this._holdMuted = false;
+    this._needsAvSync = false;
+    this._applyMute();
+    const audioStartMs = Math.round(performance.now() - t0);
+    this.log(`[player] av-sync audio-start at +${audioStartMs}ms (after video frame, ${reason})`);
+    this._lastAvSync = { reason, videoFrameMs, audioStartMs };
+    this.onState({ type: 'av-sync', reason, videoFrameMs, audioStartMs });
+  }
+
   // ---- load --------------------------------------------------------------
   async load({ engine = null, url = '', filename = '', kind = 'file', proxyBase = '', token = '' } = {}) {
     this._teardownSession();
@@ -345,6 +450,8 @@ export class WasmPlayer {
     this._subs.clear();
     this._subtitleId = null;
     this._paused = true;
+    this._needsAvSync = true;
+    this._holdMuted = false;
     const gen = this._gen;
     this._loadT0 = Date.now();
     this._zerosLogged.clear();
@@ -435,16 +542,18 @@ export class WasmPlayer {
       const syncTracks = () => {
         this.tracks.audio = (hls.audioTracks ?? []).map((t, i) => ({
           id: i, codec: t.audioCodec ?? null, language: t.lang ?? 'und',
-          label: t.name ?? t.lang ?? `Audio ${i + 1}`, channels: t.channels ?? null,
+          languageName: languageName(t.lang, t.name),
+          label: t.name ?? languageName(t.lang), channels: t.channels ?? null,
           sampleRate: null, width: null, height: null, canDecode: true,
         }));
         this.tracks.subtitle = (hls.subtitleTracks ?? []).map((t, i) => ({
           id: i, codec: 'webvtt', language: t.lang ?? 'und',
-          label: t.name ?? t.lang ?? `Subtitle ${i + 1}`, channels: null,
+          languageName: languageName(t.lang, t.name),
+          label: t.name ?? languageName(t.lang), channels: null,
           sampleRate: null, width: null, height: null, canDecode: true,
         }));
         this._audioId = hls.audioTrack;
-        this.onState({ type: 'tracks', tracks: this.tracks });
+        this._emitTracks();
       };
       hls.on(Hls.Events.MANIFEST_PARSED, (_e, data) => {
         this.tracks.video = (data?.levels ?? []).map((l, i) => ({
@@ -595,7 +704,8 @@ export class WasmPlayer {
       ]);
       const base = {
         id: t.id, codec, codecString, language: language ?? 'und',
-        label: name || language || `${kind} ${t.number}`,
+        languageName: languageName(language, name),
+        label: name || (kind === 'video' ? '' : languageName(language)) || `${kind} ${t.number}`,
         channels: null, sampleRate: null, width: null, height: null, canDecode,
       };
       if (kind === 'video') {
@@ -617,7 +727,8 @@ export class WasmPlayer {
       this._audioId = this.tracks.audio[0]?.id ?? null;
     }
     this.log(`[player] tracks video=${JSON.stringify(this.tracks.video)} audio=${JSON.stringify(this.tracks.audio)}`);
-    this.onState({ type: 'tracks', tracks: this.tracks });
+    this.log(`[player] audio languages: ${this.tracks.audio.map((a) => `${a.languageName} (${a.language})`).join(', ') || 'none'}; selected=${this.tracks.audio.find((a) => a.id === this._audioId)?.languageName ?? 'none'}`);
+    this._emitTracks();
   }
 
   async _registerWasmAudio(codecs) {
@@ -803,8 +914,10 @@ export class WasmPlayer {
     this._mse = state;
     this.video.src = url;
     this.video.playbackRate = this._rate;
-    this.video.volume = this._muted ? 0 : this._volume;
-    this.video.muted = this._muted;
+    this.video.volume = this._volume;
+    this._holdMuted = true; // A/V sync: silent until play() presents a frame
+    this._needsAvSync = true;
+    this._applyMute();
     this.video.preload = 'auto';
 
     await new Promise((resolve, reject) => {
@@ -1261,13 +1374,14 @@ export class WasmPlayer {
         if (!this.tracks.subtitle.some((s) => s.id === id)) {
           this.tracks.subtitle.push({
             id, codec: t.type, language: t.language ?? 'und',
-            label: t.name || t.language || `Subtitle ${t.number}`,
+            languageName: languageName(t.language, t.name),
+            label: t.name || languageName(t.language) || `Subtitle ${t.number}`,
             channels: null, sampleRate: null, width: null, height: null, canDecode: true,
           });
         }
       }
-      this.log(`[player] embedded subtitle tracks: ${JSON.stringify(tracks.map((t) => ({ n: t.number, type: t.type, lang: t.language })))}`);
-      this.onState({ type: 'tracks', tracks: this.tracks });
+      this.log(`[player] embedded subtitle tracks: ${JSON.stringify(tracks.map((t) => ({ n: t.number, type: t.type, lang: t.language, languageName: languageName(t.language, t.name) })))}`);
+      this._emitTracks();
       if (!tracks.length) { ended = true; parser.end?.(); }
     });
     parser.on('subtitle', (sub, trackNumber) => {
@@ -1324,7 +1438,7 @@ export class WasmPlayer {
       if (/\.(ass|ssa)$/i.test(name) || /\[Script Info\]/i.test(text)) {
         this._subs.set(id, { kind: 'ass', cues: [], header: '', complete: true, assText: text, fonts: [] });
         this.tracks.subtitle.push({
-          id, codec: 'ass', language: 'und', label: name, channels: null,
+          id, codec: 'ass', language: 'und', languageName: 'Unknown', label: name, channels: null,
           sampleRate: null, width: null, height: null, canDecode: true,
         });
       } else {
@@ -1332,12 +1446,12 @@ export class WasmPlayer {
         if (!cues.length) throw new Error(`no cues parsed from ${name} (expected SRT/VTT/ASS)`);
         this._subs.set(id, { kind: 'cues', cues, complete: true, fonts: [] });
         this.tracks.subtitle.push({
-          id, codec: /\.vtt$/i.test(name) ? 'webvtt' : 'srt', language: 'und', label: name,
+          id, codec: /\.vtt$/i.test(name) ? 'webvtt' : 'srt', language: 'und', languageName: 'Unknown', label: name,
           channels: null, sampleRate: null, width: null, height: null, canDecode: true,
         });
         this.log(`[player] external subtitle ${name}: ${cues.length} cues`);
       }
-      this.onState({ type: 'tracks', tracks: this.tracks });
+      this._emitTracks();
       await this.setSubtitleTrack(id);
       return id;
     } catch (err) {
@@ -1485,16 +1599,32 @@ export class WasmPlayer {
 
   // ---- transport ---------------------------------------------------------
   async play() {
-    this._paused = false;
     if (this.mode === 'webcodecs') {
       this._ensureAudioCtx();
       if (this._wc && !this._wc.audioOk) {
         this._wc.wallStart = performance.now();
       }
+      if (this._needsAvSync || (this._wc && this._wc.lastPresented < 0)) {
+        await this._playAvSync('play');
+        return;
+      }
+      this._paused = false;
+      this._holdMuted = false;
+      this._applyMute();
       await this._audioCtx?.resume().catch((e) =>
         this._diag('decode', 'audiocontext-resume', null, e, 'autoplay policy may need a user gesture'));
       return;
     }
+    // A/V sync gate: after load/seek/audio-switch, or while the element is
+    // still seeking / has no future data, audio stays muted until a video
+    // frame is actually presented (v1.0.5 — sound before picture fix).
+    if (this.video && (this._needsAvSync || this.video.seeking || this.video.readyState < 3)) {
+      await this._playAvSync('play');
+      return;
+    }
+    this._paused = false;
+    this._holdMuted = false;
+    this._applyMute();
     try { await this.video?.play(); }
     catch (err) {
       // Interrupted by a seek remux restart / pause: transition artefact,
@@ -1511,6 +1641,7 @@ export class WasmPlayer {
   }
 
   async pause() {
+    this._avSyncSeq++; // cancel any pending audio-unmute
     if (this.mode === 'webcodecs') {
       if (this._wc && !this._wc.audioOk) this._wc.frozenAt = this._wcClock();
       this._paused = true;
@@ -1638,6 +1769,10 @@ export class WasmPlayer {
 
   async _executeSeek(t, wasPaused, seq) {
     const stale = () => seq !== this._seekSeq;
+    // A/V sync: silence audio the moment the seek starts; it unmutes only
+    // after the first frame at the target is presented (play() gate).
+    this._needsAvSync = true;
+    if (!wasPaused) { this._holdMuted = true; this._applyMute(); }
     const engine = this._loadArgs?.engine;
     // Direct/stored: fetch the seek part NOW — urgent chunks, middle
     // skipped, fill forward from here (chunk-engine seekToByte).
@@ -1669,7 +1804,21 @@ export class WasmPlayer {
       for (let i = 0; i < (b?.length ?? 0); i++) {
         if (local >= b.start(i) && local <= b.end(i)) buffered = true;
       }
-      if (buffered) { this.video.currentTime = local; return; }
+      if (buffered) {
+        this.video.currentTime = local;
+        if (!wasPaused) {
+          // Wait for the seek to land, then gate audio on presented frame.
+          await new Promise((resolve) => {
+            const done = () => { cleanup(); resolve(); };
+            const cleanup = () => { this.video.removeEventListener('seeked', done); clearTimeout(timer); };
+            const timer = setTimeout(done, 5000);
+            this.video.addEventListener('seeked', done);
+            if (!this.video.seeking) done();
+          });
+          if (!stale()) await this._playAvSync('seek-buffered');
+        }
+        return;
+      }
       const prevTime = this.currentTime;
       this.log(`[player] MSE seek outside buffered range; restarting remux at ${t.toFixed(1)}s (urgent chunks fetching, recovery armed at ${prevTime.toFixed(1)}s)`);
       this._seekTransitionUntil = Date.now() + 60000;
@@ -1702,7 +1851,19 @@ export class WasmPlayer {
       if (!wasPaused) await this.play();
       return;
     }
-    if (this.video) this.video.currentTime = t;
+    if (this.video) {
+      this.video.currentTime = t;
+      if (!wasPaused) {
+        await new Promise((resolve) => {
+          const done = () => { cleanup(); resolve(); };
+          const cleanup = () => { this.video.removeEventListener('seeked', done); clearTimeout(timer); };
+          const timer = setTimeout(done, 5000);
+          this.video.addEventListener('seeked', done);
+          if (!this.video.seeking) done();
+        });
+        if (!stale()) await this._playAvSync('seek-direct');
+      }
+    }
   }
 
   async setRate(rate) {
@@ -1726,55 +1887,101 @@ export class WasmPlayer {
   setVolume(volume, muted = this._muted) {
     this._volume = clamp(Number(volume) || 0, 0, 1);
     this._muted = !!muted;
-    if (this._gain) this._gain.gain.value = this._muted ? 0 : this._volume;
-    if (this.video) { this.video.volume = this._volume; this.video.muted = this._muted; }
+    if (this.video) this.video.volume = this._volume;
+    this._applyMute();
   }
 
+  /**
+   * Switch audio language mid-playback (v1.0.5). Position and play state
+   * are preserved: the remux/WebCodecs session restarts at the current
+   * media time with the new track, audio held muted until the first
+   * video frame at that position is presented. On failure the previous
+   * track is restored at the same position and the error rethrown so the
+   * UI can revert its selection — never a silent no-op switch.
+   */
   async setAudioTrack(id) {
-    this.log(`[player] audio track -> ${id} (mode=${this.mode})`);
+    const target = this.tracks.audio.find((t) => t.id === id);
+    const targetName = target?.languageName ?? languageName(target?.language, target?.label);
+    if (!target && this.mode !== 'hls') {
+      throw new Error(`audio track id=${id} not in track list (${this.tracks.audio.map((t) => `${t.id}:${t.languageName}`).join(', ')})`);
+    }
+    if (id === this._audioId && this.mode !== 'hls') {
+      this.log(`[player] audio track already ${targetName} (id=${id}) — no switch needed`);
+      return { id, languageName: targetName, position: this.currentTime, unchanged: true };
+    }
+    const prevId = this._audioId;
+    const prevName = this.tracks.audio.find((t) => t.id === prevId)?.languageName ?? 'none';
+    const position = this.currentTime;
+    const wasPaused = this.paused;
+    this.log(`[player] audio switch ${prevName} -> ${targetName} (id=${prevId} -> ${id}, mode=${this.mode}, at ${position.toFixed(2)}s, ${wasPaused ? 'paused' : 'playing'})`);
     this._audioId = id;
-    const aInfo = this.tracks.audio.find((t) => t.id === id);
-    if (aInfo && aInfo.canDecode === false && this.mode !== 'hls') {
-      this._audioError(aInfo.codec, new Error(`selected audio codec ${aInfo.codec} is not decodable`),
+    this._needsAvSync = true;
+    if (!wasPaused) { this._holdMuted = true; this._applyMute(); }
+    if (target && target.canDecode === false && this.mode !== 'hls') {
+      this._audioError(target.codec, new Error(`selected audio codec ${target.codec} is not decodable`),
         'keeping current playback; switch back or pick another track');
     }
-    if (this.mode === 'hls' && this._hls) { this._hls.audioTrack = id; return; }
-    if (this.mode === 'webcodecs') {
-      const t = this.currentTime;
-      const wasPaused = this.paused;
-      const gen = ++this._gen;
-      this._teardownWebcodecs();
-      await this._webcodecsStart(t, gen);
-      if (!wasPaused) await this.play();
-      return;
-    }
-    if (this.mode === 'mse-remux') {
-      const t = this.currentTime;
-      const wasPaused = this.paused;
-      const gen = ++this._gen;
-      this._teardownMse();
-      await this._buildInput(); await this._probeTracks();
-      // _probeTracks may reset selection if id vanished; restore ours.
-      this._audioId = id;
-      const elig = await this._mseEligibility(this.tracks.video[0],
-        this.tracks.audio.find((x) => x.id === id));
-      if (elig !== null) {
-        this._diag('mse', 'audio-switch', aInfo?.codec ?? null, new Error(elig),
-          'new audio track cannot go through MSE; switching to WebCodecs');
-        await this._webcodecsStart(t, gen);
-        this._setMode('webcodecs', 'audio track switch left MSE');
+    try {
+      if (this.mode === 'hls' && this._hls) {
+        this._hls.audioTrack = id;
+      } else if (this.mode === 'webcodecs') {
+        const gen = ++this._gen;
+        this._teardownWebcodecs();
+        await this._buildInput(); await this._probeTracks();
+        this._audioId = id;
+        await this._webcodecsStart(position, gen);
+        if (!wasPaused) await this.play();
+      } else if (this.mode === 'mse-remux') {
+        const gen = ++this._gen;
+        this._teardownMse();
+        await this._buildInput(); await this._probeTracks();
+        // _probeTracks may reset selection if id vanished; restore ours.
+        this._audioId = id;
+        const elig = await this._mseEligibility(this.tracks.video[0],
+          this.tracks.audio.find((x) => x.id === id));
+        if (elig !== null) {
+          this._diag('mse', 'audio-switch', target?.codec ?? null, new Error(elig),
+            'new audio track cannot go through MSE; switching to WebCodecs');
+          await this._webcodecsStart(position, gen);
+          this._setMode('webcodecs', 'audio track switch left MSE');
+        } else {
+          await this._mseStart(position, gen);
+        }
+        if (!wasPaused) await this.play();
       } else {
-        await this._mseStart(t, gen);
+        throw new Error(`audio switching not possible in ${this.mode} mode (direct playback exposes only the default audio track)`);
       }
-      if (!wasPaused) await this.play();
-      return;
+    } catch (err) {
+      // Restore previous language at the same position; UI reverts too.
+      this.log(`[player] audio switch to ${targetName} failed (${err.message}) — restoring ${prevName} at ${position.toFixed(2)}s`);
+      this._audioId = prevId;
+      try {
+        if (this.mode === 'mse-remux' || this.mode === 'webcodecs') {
+          const gen = ++this._gen;
+          this._teardownMse(); this._teardownWebcodecs();
+          await this._buildInput(); await this._probeTracks();
+          this._audioId = prevId;
+          if (this.mode === 'webcodecs') await this._webcodecsStart(position, gen);
+          else await this._mseStart(position, gen);
+          if (!wasPaused) await this.play();
+        }
+      } catch (err2) {
+        this._diag('decode', 'audio-switch-recovery', target?.codec ?? null, err2,
+          `switch to ${targetName} and restore of ${prevName} both failed`);
+      }
+      this._emitTracks();
+      throw err;
     }
-    this._diag('decode', 'audio-switch', aInfo?.codec ?? null,
-      new Error(`audio switching not possible in ${this.mode} mode`),
-      'direct playback exposes only the default audio track');
+    const nowAt = this.currentTime;
+    this.log(`[player] audio switched to ${targetName} (id=${id}) at ${nowAt.toFixed(2)}s (was ${position.toFixed(2)}s, position preserved)`);
+    this._emitTracks();
+    this.onState({ type: 'audio-track-changed', id, languageName: targetName, position: nowAt });
+    return { id, languageName: targetName, position: nowAt };
   }
 
   _teardownSession() {
+    this._avSyncSeq++;
+    this._holdMuted = false;
     this._gen++;
     this._seekSeq++;
     clearTimeout(this._seekTimer);
