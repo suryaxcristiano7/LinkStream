@@ -76,13 +76,25 @@ const RULES = [
     reason: 'Pixeldrain hotlink protection (403 hotlink_detected)',
     pattern: /hotlink_detected/i,
     test: (ev, text) => (/hotlink_detected/i.test(text) ? 0.98 : 0),
-    nextAction: 'Pixeldrain only allows hotlinking on premium accounts. Open the pixeldrain viewer page in your browser and play/download from there, use a premium account link, or route it through the LinkStream Worker so the request does not look like a hotlink.',
+    nextAction: 'Pixeldrain only allows hotlinking on premium accounts, so it refused your IP/session. Retry via the LinkStream proxy (different IP) — if no proxy is set, add the proxy URL + token in Settings and retry — or open the Pixeldrain viewer page in your browser and play/download from there.',
   },
   {
-    reason: 'Pixeldrain rate limit — captcha required (free transfer limit)',
-    pattern: /file_rate_limited_captcha_required|ip_download_limited_captcha_required/i,
-    test: (ev, text) => (/file_rate_limited_captcha_required|ip_download_limited_captcha_required/i.test(text) ? 0.98 : 0),
-    nextAction: 'Pixeldrain free transfer limit hit for this file/IP (6 GB/day free). Open the viewer page and solve its captcha there, wait for the limit to reset, or use a premium account. LinkStream does not solve captchas.',
+    reason: 'Pixeldrain file rate limit — captcha required (file_rate_limited_captcha_required)',
+    pattern: /file_rate_limited_captcha_required/i,
+    test: (ev, text) => (/file_rate_limited_captcha_required/i.test(text) ? 0.98 : 0),
+    nextAction: 'This file has used its free transfer allowance. Retry via the LinkStream proxy (different IP) — if no proxy is set, add the proxy URL + token in Settings and retry — or open the viewer page and solve its captcha there, or wait for the limit to reset. LinkStream does not solve captchas.',
+  },
+  {
+    reason: 'Pixeldrain per-IP daily limit — captcha required (ip_download_limited_captcha_required)',
+    pattern: /ip_download_limited_captcha_required/i,
+    test: (ev, text) => (/ip_download_limited_captcha_required/i.test(text) ? 0.98 : 0),
+    nextAction: 'Your IP has used its free daily transfer allowance (6 GB/day). Retry via the LinkStream proxy (different IP) — if no proxy is set, add the proxy URL + token in Settings and retry — or open the viewer page and solve its captcha there, or wait for the daily limit to reset. LinkStream does not solve captchas.',
+  },
+  {
+    reason: 'ZIP deflate stream interrupted (sequential inflate)',
+    pattern: /zip inflate/i,
+    test: (ev, text) => (/zip inflate (halted|ended early|fetch failed)/i.test(text) ? 0.93 : 0),
+    nextAction: 'Deflate ZIP entries inflate sequentially on one connection — no parallel boost and no mid-stream resume. Retry the link (inflation restarts from byte 0), prefer a stored-zip or direct-file version if the host offers one, or hand off to VLC/MX.',
   },
   {
     reason: 'Cloudflare challenge wall',
@@ -172,7 +184,7 @@ const RULES = [
       : ev.status === 403 && MEDIA_STAGE.test(ev.stage || '') ? 0.78
       : ev.status === 403 ? 0.62
       : 0,
-    nextAction: 'Play it through the LinkStream Worker proxy, which sends the page as Referer with a browser User-Agent. If it still 403s, the link is probably signed/IP-bound — generate a fresh one.',
+    nextAction: 'Retry via the LinkStream proxy (different IP, page as Referer) — if no proxy is set, add the proxy URL + token in Settings and retry. If it still 403s, the link is probably signed/IP-bound — generate a fresh one.',
   },
   {
     reason: 'File gone (404/410)',

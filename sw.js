@@ -25,11 +25,16 @@
 //    (engine.read) does not have this limitation; this endpoint is the
 //    <video> fallback.
 //
-// Caching: cache-first ONLY for the same-origin static shell, versioned.
+// Caching: network-first for the same-origin static shell (cached copy is
+// the offline fallback), versioned cache name. Cache-first here served a
+// stale app.js indefinitely when only JS changed — never again. Bump
+// CACHE_NAME on every release as well; app.js registers with
+// updateViaCache:'none', checks reg.update() each load, and reloads once
+// on controllerchange so a new shell actually runs.
 // Cross-origin media is never cached (it would blow the quota and go stale
 // behind expiring tokens anyway).
 
-const CACHE_NAME = 'linkstream-shell-v1';
+const CACHE_NAME = 'linkstream-shell-v1.0.1'; // bump every release
 const SHELL_FILES = [
   './',
   './index.html',
@@ -41,6 +46,8 @@ const SHELL_FILES = [
   './js/player.js',
   './js/capability.js',
   './js/diagnose.js',
+  './js/zip.js',
+  './js/zip-stream.js',
 ];
 
 self.addEventListener('install', (event) => {
@@ -49,7 +56,9 @@ self.addEventListener('install', (event) => {
     // Add files individually: one missing optional module must not sink the
     // whole shell install (cache.addAll is atomic).
     await Promise.all(SHELL_FILES.map(async (file) => {
-      try { await cache.add(file); } catch { /* module may not exist yet */ }
+      // cache:'reload' bypasses the HTTP cache (Pages max-age=600) so the
+      // precache cannot bake in the previous release's files.
+      try { await cache.add(new Request(file, { cache: 'reload' })); } catch { /* module may not exist yet */ }
     }));
     await self.skipWaiting();
   })());
@@ -216,13 +225,18 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Same-origin static shell: cache-first, fill cache on miss.
+  // Same-origin static shell: network-first (fresh JS/CSS every load),
+  // cached copy only as offline fallback.
   event.respondWith((async () => {
     const cache = await caches.open(CACHE_NAME);
-    const cached = await cache.match(event.request, { ignoreSearch: true });
-    if (cached) return withCoiHeaders(cached);
-    const fresh = await fetch(event.request);
-    if (fresh.ok) cache.put(event.request, fresh.clone()).catch(() => {});
-    return withCoiHeaders(fresh);
+    try {
+      const fresh = await fetch(event.request);
+      if (fresh.ok) cache.put(event.request, fresh.clone()).catch(() => {});
+      return withCoiHeaders(fresh);
+    } catch {
+      const cached = await cache.match(event.request, { ignoreSearch: true });
+      if (cached) return withCoiHeaders(cached);
+      throw new Error('offline and no cached shell file');
+    }
   })());
 });

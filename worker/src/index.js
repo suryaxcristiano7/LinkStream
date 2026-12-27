@@ -263,12 +263,22 @@ export function knownHostTransform(rawUrl) {
     return null;
   }
   if (host === 'pixeldrain.com' || host.endsWith('.pixeldrain.com') || host === 'pixeldrain.dev' || host.endsWith('.pixeldrain.dev')) {
-    const id = u.pathname.match(/^\/u\/([A-Za-z0-9]+)/)?.[1];
-    if (id) {
+    // Viewer /u/{id}, direct /api/file/{id} (what users paste after copying a
+    // download link), and /file/{id} all name the same file. /api/file/{id}/info
+    // and /file/{id}/thumbnail etc. are metadata, not the file — excluded by
+    // anchoring the id to end-of-path.
+    const m = u.pathname.match(/^\/(u|api\/file|file)\/([A-Za-z0-9]+)\/?$/);
+    if (m) {
+      const id = m[2];
       return {
         url: `https://${u.hostname}/api/file/${encodeURIComponent(id)}`,
         technique: 'known-pixeldrain',
-        detail: 'Pixeldrain /u/ page rewritten to /api/file/',
+        detail: m[1] === 'u'
+          ? 'Pixeldrain /u/ page rewritten to /api/file/'
+          : `Pixeldrain /${m[1]}/ direct link recognised as known file candidate`,
+        pixeldrainId: id,
+        infoUrl: `https://${u.hostname}/api/file/${encodeURIComponent(id)}/info`,
+        viewerUrl: `https://${u.hostname}/u/${encodeURIComponent(id)}`,
       };
     }
     return null;
@@ -295,6 +305,219 @@ export function knownHostTransform(rawUrl) {
   return null;
 }
 
+// ------------------------------------------------------- HTTP error bodies
+// A 4xx with a JSON/text body is an API error, not a web page: it must be
+// captured into the log and diagnosed specifically (Pixeldrain error codes),
+// never fed to the HTML extractor ladder where generic wall regexes misfire
+// (e.g. hotlink JSON mentioning "premium" -> bogus premium-required wall).
+export function isJsonErrorBody(contentType = '', body = '') {
+  const ct = String(contentType || '').toLowerCase();
+  if (/json/.test(ct)) return true;
+  const text = String(body || '').trim();
+  if (!text.startsWith('{') && !text.startsWith('[')) return false;
+  try { JSON.parse(text); return true; } catch { return false; }
+}
+
+export function bodySnippetOf(body, limit = 300) {
+  return redactText(String(body ?? '').replace(/\s+/g, ' ').trim()).slice(0, limit);
+}
+
+/**
+ * Specific, actionable description of an HTTP error response.
+ * Returns {code, reason, nextAction} — code is the host's machine error
+ * code when one is recognised (Pixeldrain), else null.
+ */
+export function describeHttpError({ status = 0, contentType = '', body = '', url = '', proxyConfigured = false } = {}) {
+  const text = String(body || '');
+  const snippet = bodySnippetOf(text);
+  const proxyHint = proxyConfigured
+    ? 'Retry via the LinkStream proxy (different IP) — if the proxy route also fails, open the viewer page and solve any captcha there, or wait for the limit to reset.'
+    : 'No proxy is configured: add your proxy URL + token in Settings and retry (the proxy fetches from a different IP, which clears per-IP limits), or open the viewer page and solve any captcha there / wait for the limit to reset.';
+  if (/hotlink_detected/i.test(text)) {
+    return {
+      code: 'hotlink_detected',
+      reason: `Pixeldrain hotlink protection (HTTP ${status} hotlink_detected): Pixeldrain only allows hotlinking/direct embedding for premium accounts, so it refused this request from your IP/session. Body: ${snippet}`,
+      nextAction: proxyHint,
+    };
+  }
+  if (/file_rate_limited_captcha_required/i.test(text)) {
+    return {
+      code: 'file_rate_limited_captcha_required',
+      reason: `Pixeldrain file rate limit (HTTP ${status} file_rate_limited_captcha_required): this file has used its free transfer allowance, so Pixeldrain demands a captcha before more free downloads. Body: ${snippet}`,
+      nextAction: proxyHint,
+    };
+  }
+  if (/ip_download_limited_captcha_required/i.test(text)) {
+    return {
+      code: 'ip_download_limited_captcha_required',
+      reason: `Pixeldrain per-IP daily limit (HTTP ${status} ip_download_limited_captcha_required): your IP has used its free daily transfer allowance (6 GB/day), so Pixeldrain demands a captcha. Body: ${snippet}`,
+      nextAction: proxyHint,
+    };
+  }
+  const generic = {
+    401: 'authentication required — the host wants a login/session for this link',
+    403: 'forbidden — hotlink/referer protection, an expired or IP-bound signed link, or a rate limit',
+    404: 'not found — the file was deleted/moved or the link is mistyped',
+    410: 'gone — the file was deleted',
+    429: 'rate limited — too many requests from this IP',
+  }[status];
+  return {
+    code: null,
+    reason: `HTTP ${status}${contentType ? ` ${contentType}` : ''} from ${redactUrl(url)}${generic ? `: ${generic}` : ''}.${snippet ? ` Body: ${snippet}` : ''}`,
+    nextAction: [401, 403, 429].includes(status)
+      ? proxyHint
+      : 'Check the link on the original page for a fresh URL.',
+  };
+}
+
+// ------------------------------------------------------------- ZIP parsing
+// (mirrored from js/zip.js — keep in sync)
+export function isZipContentType(contentType = '') {
+  return /application\/(x-)?zip\b|application\/x-zip-compressed/i.test(String(contentType));
+}
+
+export function looksLikeZipUrl(url = '', disposition = '') {
+  if (/filename\*?=[^;]*\.zip/i.test(String(disposition))) return true;
+  try {
+    return /\.zip$/i.test(new URL(String(url)).pathname);
+  } catch {
+    return /\.zip(?:[?#]|$)/i.test(String(url));
+  }
+}
+
+export function isMediaFilename(name = '') {
+  const ext = String(name).split('.').pop().toLowerCase();
+  return MEDIA_EXTS.has(ext);
+}
+
+function u16(bytes, off) { return bytes[off] | (bytes[off + 1] << 8); }
+function u32(bytes, off) {
+  return (bytes[off] | (bytes[off + 1] << 8) | (bytes[off + 2] << 16) | (bytes[off + 3] << 24)) >>> 0;
+}
+function u64(bytes, off) {
+  // ZIP64 sizes/offsets: exact up to 2^53, plenty for media files.
+  return u32(bytes, off) + u32(bytes, off + 4) * 2 ** 32;
+}
+
+function parseZip64Extra(extra, fields) {
+  // Extra field 0x0001: values appear only for header fields set to 0xFFFFFFFF,
+  // in order uncompressed, compressed, local offset, disk.
+  let off = 0;
+  const out = { ...fields };
+  while (off + 4 <= extra.length) {
+    const id = u16(extra, off);
+    const len = u16(extra, off + 2);
+    const data = extra.subarray(off + 4, off + 4 + len);
+    if (id === 0x0001) {
+      let p = 0;
+      if (out.uncompressedSize === 0xffffffff && p + 8 <= data.length) { out.uncompressedSize = u64(data, p); p += 8; }
+      if (out.compressedSize === 0xffffffff && p + 8 <= data.length) { out.compressedSize = u64(data, p); p += 8; }
+      if (out.localHeaderOffset === 0xffffffff && p + 8 <= data.length) { out.localHeaderOffset = u64(data, p); p += 8; }
+    }
+    off += 4 + len;
+  }
+  return out;
+}
+
+/**
+ * Parse a ZIP local file header at `offset` within `bytes`.
+ * Returns null when the PK\x03\x04 signature is absent / header truncated.
+ * dataOffset is relative to the start of `bytes` (add the fetch offset).
+ */
+export function parseLocalHeader(bytes, offset = 0) {
+  if (!bytes || bytes.length < offset + 30) return null;
+  if (u32(bytes, offset) !== 0x04034b50) return null;
+  const flags = u16(bytes, offset + 6);
+  const method = u16(bytes, offset + 8);
+  const compressedSize = u32(bytes, offset + 18);
+  const uncompressedSize = u32(bytes, offset + 22);
+  const nameLen = u16(bytes, offset + 26);
+  const extraLen = u16(bytes, offset + 28);
+  if (bytes.length < offset + 30 + nameLen + extraLen) return null;
+  const nameBytes = bytes.subarray(offset + 30, offset + 30 + nameLen);
+  const filename = new TextDecoder('utf-8').decode(nameBytes);
+  const extra = bytes.subarray(offset + 30 + nameLen, offset + 30 + nameLen + extraLen);
+  const sizes = parseZip64Extra(extra, { compressedSize, uncompressedSize, localHeaderOffset: offset });
+  return {
+    method,
+    flags,
+    hasDataDescriptor: Boolean(flags & 0x08),
+    filename,
+    // With a data descriptor (flag bit 3) local sizes are 0 — real sizes live
+    // in the central directory / descriptor after the data.
+    compressedSize: sizes.compressedSize || null,
+    uncompressedSize: sizes.uncompressedSize || null,
+    extraLength: extraLen,
+    dataOffset: offset + 30 + nameLen + extraLen,
+  };
+}
+
+/**
+ * Parse the central directory from a tail slice of the archive.
+ * `bytes` is the tail, `tailStart` its absolute offset in the outer file.
+ * Returns {entries, cdOffset, cdSize, totalEntries} or null when no EOCD
+ * (or ZIP64 EOCD locator) is present in the slice.
+ */
+export function parseCentralDirectory(bytes, tailStart = 0) {
+  if (!bytes || bytes.length < 22) return null;
+  let eocd = -1;
+  for (let i = bytes.length - 22; i >= 0; i--) {
+    if (u32(bytes, i) === 0x06054b50) { eocd = i; break; }
+  }
+  if (eocd < 0) return null;
+  let totalEntries = u16(bytes, eocd + 10);
+  let cdSize = u32(bytes, eocd + 12);
+  let cdOffset = u32(bytes, eocd + 16);
+  if (cdOffset === 0xffffffff || cdSize === 0xffffffff || totalEntries === 0xffff) {
+    // ZIP64: locator sits 20 bytes before the EOCD, record before that.
+    const loc = eocd - 20;
+    if (loc >= 0 && u32(bytes, loc) === 0x07064b50) {
+      const recAbs = u64(bytes, loc + 8);
+      const rec = recAbs - tailStart;
+      if (rec >= 0 && rec + 56 <= bytes.length && u32(bytes, rec) === 0x06064b50) {
+        totalEntries = u64(bytes, rec + 32);
+        cdSize = u64(bytes, rec + 40);
+        cdOffset = u64(bytes, rec + 48);
+      }
+    }
+  }
+  const entries = [];
+  let p = cdOffset - tailStart;
+  if (p < 0) return { entries, cdOffset, cdSize, totalEntries, cdInTail: false };
+  while (p + 46 <= bytes.length && u32(bytes, p) === 0x02014b50) {
+    const flags = u16(bytes, p + 8);
+    const method = u16(bytes, p + 10);
+    const compressedSize = u32(bytes, p + 20);
+    const uncompressedSize = u32(bytes, p + 24);
+    const nameLen = u16(bytes, p + 28);
+    const extraLen = u16(bytes, p + 30);
+    const commentLen = u16(bytes, p + 32);
+    const localHeaderOffset = u32(bytes, p + 42);
+    if (p + 46 + nameLen + extraLen > bytes.length) break;
+    const filename = new TextDecoder('utf-8').decode(bytes.subarray(p + 46, p + 46 + nameLen));
+    const extra = bytes.subarray(p + 46 + nameLen, p + 46 + nameLen + extraLen);
+    const fixed = parseZip64Extra(extra, { compressedSize, uncompressedSize, localHeaderOffset });
+    entries.push({
+      filename,
+      method,
+      flags,
+      compressedSize: fixed.compressedSize || null,
+      uncompressedSize: fixed.uncompressedSize || null,
+      localHeaderOffset: fixed.localHeaderOffset,
+    });
+    p += 46 + nameLen + extraLen + commentLen;
+  }
+  return { entries, cdOffset, cdSize, totalEntries, cdInTail: true };
+}
+
+/** Largest media entry wins; otherwise largest entry; null for empty. */
+export function chooseMediaEntry(entries = []) {
+  if (!entries.length) return null;
+  const media = entries.filter((e) => isMediaFilename(e.filename));
+  const pool = media.length ? media : entries;
+  return [...pool].sort((a, b) => (b.uncompressedSize || 0) - (a.uncompressedSize || 0))[0];
+}
+
 // ------------------------------------------------------------------- walls
 export function detectWalls(html = '', status = 0, headers = {}) {
   const text = String(html ?? '');
@@ -307,6 +530,16 @@ export function detectWalls(html = '', status = 0, headers = {}) {
   const add = (type, detail) => {
     if (!walls.some((w) => w.type === type)) walls.push({ type, detail });
   };
+  // JSON API error bodies (e.g. Pixeldrain hotlink/rate-limit responses that
+  // mention "premium"/"captcha" in prose) are not HTML walls — the specific
+  // error code is diagnosed from the body snippet instead. Only a real
+  // Cloudflare mitigation header still counts.
+  if (isJsonErrorBody('', text)) {
+    if (headerText.includes('cf-mitigated')) {
+      add('cloudflare-challenge', 'Cloudflare challenge page detected; not bypassed');
+    }
+    return walls;
+  }
   if (
     headerText.includes('cf-mitigated') ||
     lower.includes('just a moment') ||
@@ -960,14 +1193,21 @@ async function probeCandidate(candidate, { pageUrl, jar, attempts }) {
             : null;
         const rangeSupported =
           response.status === 206 || /bytes/i.test(response.headers.get('accept-ranges') || '');
-        try { await response.body?.cancel(); } catch { /* ignore */ }
+        // Capture JSON/text error bodies: the real reason lives there
+        // (Pixeldrain hotlink_detected / *_captcha_required).
+        let errorSnippet = '';
+        if (response.status >= 400 && mode === 'range' && /json|text/i.test(ct)) {
+          errorSnippet = bodySnippetOf(await readTextLimited(response, 64 * 1024).catch(() => ''));
+        } else {
+          try { await response.body?.cancel(); } catch { /* ignore */ }
+        }
         const okStatus = response.status === 200 || response.status === 206;
         const okType =
           /^(video|audio)\//i.test(ct) ||
           /mpegurl|dash\+xml|octet-stream|x-matroska/i.test(ct) ||
           /attachment/i.test(disposition) ||
           ((ct === '' || /text\/plain/i.test(ct)) && Boolean(mediaKind(candidate.url)));
-        lastDetail = `${variant.name} ${mode} -> HTTP ${response.status} ${ct || 'no content-type'}${size ? ` size ${size}` : ''}${rangeSupported ? ' range-ok' : ''}`;
+        lastDetail = `${variant.name} ${mode} -> HTTP ${response.status} ${ct || 'no content-type'}${size ? ` size ${size}` : ''}${rangeSupported ? ' range-ok' : ''}${errorSnippet ? ` body: ${errorSnippet}` : ''}`;
         if (okStatus && okType) {
           attempts.push({
             technique: 'candidate-validation',
@@ -1033,6 +1273,81 @@ function mergeExtracted(target, extracted, prefix) {
   target.captcha = target.walls.some((w) => /captcha|turnstile|cloudflare/.test(w.type));
 }
 
+
+async function fetchRangeBytesWorker(url, start, end, jar) {
+  const { response, finalUrl } = await fetchManual(url, {
+    headers: { 'User-Agent': DESKTOP_UA, Range: `bytes=${start}-${end}`, Accept: '*/*' },
+    jar, timeoutMs: 20000,
+  });
+  if (!response.ok && response.status !== 206) {
+    const ct = response.headers.get('content-type') || '';
+    const body = /json|text/i.test(ct) ? await readTextLimited(response, 64 * 1024).catch(() => '') : '';
+    try { await response.body?.cancel(); } catch { /* ignore */ }
+    const err = new Error(`range fetch ${start}-${end} -> HTTP ${response.status} ${ct}${body ? ` body: ${bodySnippetOf(body)}` : ''}`);
+    err.status = response.status;
+    err.bodySnippet = bodySnippetOf(body);
+    throw err;
+  }
+  const total = Number((response.headers.get('content-range') || '').match(/\/(\d+)$/)?.[1])
+    || Number(response.headers.get('content-length')) || null;
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  return { bytes: response.status === 200 ? bytes.subarray(start, end + 1) : bytes, total, finalUrl };
+}
+
+async function probeZipWorker(url, { jar, attempts }) {
+  const say = (detail) => attempts.push({ technique: 'zip-stream', outcome: 'found', detail: redactText(detail) });
+  const head = await fetchRangeBytesWorker(url, 0, 8191, jar);
+  const first = parseLocalHeader(head.bytes, 0);
+  if (!first) throw new Error(`ZIP probe failed: no PK local file header at byte 0 of ${redactUrl(url)}`);
+  const outerSize = head.total;
+  say(`zip-detect: PK archive${outerSize ? ` outer ${outerSize} bytes` : ''}; first entry "${first.filename}" method ${first.method}${first.hasDataDescriptor ? ' data-descriptor' : ''} data offset ${first.dataOffset}`);
+  let entry = null;
+  let entryCount = 1;
+  if (outerSize && outerSize > 22) {
+    try {
+      const tailLen = Math.min(outerSize, 256 * 1024);
+      const tailStart = outerSize - tailLen;
+      const tail = await fetchRangeBytesWorker(url, tailStart, outerSize - 1, jar);
+      let cd = parseCentralDirectory(tail.bytes, tailStart);
+      if (cd && !cd.cdInTail && cd.cdOffset != null) {
+        const cdBytes = await fetchRangeBytesWorker(url, cd.cdOffset, cd.cdOffset + Math.min(cd.cdSize, 1024 * 1024) - 1, jar);
+        const eocd = new Uint8Array(22);
+        const dv = new DataView(eocd.buffer);
+        dv.setUint32(0, 0x06054b50, true);
+        dv.setUint16(10, cd.totalEntries > 0xffff ? 0xffff : cd.totalEntries, true);
+        dv.setUint32(12, cd.cdSize, true);
+        dv.setUint32(16, cd.cdOffset, true);
+        const joined = new Uint8Array(cdBytes.bytes.length + 22);
+        joined.set(cdBytes.bytes, 0);
+        joined.set(eocd, cdBytes.bytes.length);
+        cd = parseCentralDirectory(joined, cd.cdOffset);
+      }
+      if (cd?.entries?.length) {
+        entryCount = cd.entries.length;
+        entry = chooseMediaEntry(cd.entries);
+        say(`zip-central-directory: ${entryCount} entries; chose "${entry.filename}" method ${entry.method} compressed ${entry.compressedSize ?? 'unknown'} inner ${entry.uncompressedSize ?? 'unknown'}`);
+      }
+    } catch (err) {
+      attempts.push({ technique: 'zip-stream', outcome: 'error', detail: `central directory: ${err?.message || err}; using first entry` });
+    }
+  }
+  let dataOffset = first.dataOffset;
+  if (entry && entry.localHeaderOffset > 0) {
+    const local = await fetchRangeBytesWorker(url, entry.localHeaderOffset, entry.localHeaderOffset + 8191, jar);
+    const parsed = parseLocalHeader(local.bytes, 0);
+    if (!parsed) throw new Error(`ZIP probe failed: entry "${entry.filename}" local header unreadable`);
+    dataOffset = entry.localHeaderOffset + parsed.dataOffset;
+  }
+  const innerFilename = entry?.filename || first.filename;
+  const method = entry?.method ?? first.method;
+  const compressedSize = entry?.compressedSize ?? first.compressedSize ?? null;
+  const innerSize = entry?.uncompressedSize ?? first.uncompressedSize ?? null;
+  if (!isMediaFilename(innerFilename)) throw new Error(`ZIP archive contains no media entry (chose "${innerFilename}")`);
+  if (method !== 0 && method !== 8) throw new Error(`ZIP entry "${innerFilename}" uses compression method ${method} (only stored=0/deflate=8 supported)`);
+  say(`zip-entry: "${innerFilename}" method ${method} data offset ${dataOffset} inner ${innerSize ?? 'unknown until inflated'} compressed ${compressedSize ?? 'unknown'}`);
+  return { method, innerFilename, innerSize, compressedSize, dataOffset, outerSize, entryCount };
+}
+
 async function resolvePage(rawUrl, options = {}) {
   const {
     jar = new CookieJar(),
@@ -1091,13 +1406,35 @@ async function resolvePage(rawUrl, options = {}) {
       }));
     }
   } else {
+    // Direct-sniff probe: 1-byte Range GET, never a bare full GET of what may
+    // be a multi-GB media file. A 206 non-media body means "page" and is
+    // re-fetched in full below; HEAD is the variant for 405/501 hosts.
     ({ response, finalUrl } = await fetchManual(effectiveUrl, {
       headers: {
         'User-Agent': DESKTOP_UA,
+        Range: 'bytes=0-0',
         Accept: 'text/html,application/xhtml+xml,video/*,audio/*,application/vnd.apple.mpegurl,application/dash+xml,*/*;q=0.8',
       },
       jar, hops,
     }));
+    if (response.status === 405 || response.status === 501) {
+      attempts.push({ technique: 'direct-sniff', outcome: 'none', detail: `range probe -> HTTP ${response.status}; trying HEAD variant` });
+      try { await response.body?.cancel(); } catch { /* ignore */ }
+      const head = await fetchManual(effectiveUrl, {
+        method: 'HEAD',
+        headers: { 'User-Agent': DESKTOP_UA, Accept: '*/*' },
+        jar, hops,
+      });
+      if (head.response.ok && isMediaResponse(head.response, head.finalUrl)) {
+        response = head.response;
+        finalUrl = head.finalUrl;
+      } else {
+        ({ response, finalUrl } = await fetchManual(effectiveUrl, {
+          headers: { 'User-Agent': DESKTOP_UA, Accept: 'text/html,application/xhtml+xml,*/*;q=0.8' },
+          jar, hops,
+        }));
+      }
+    }
   }
   if (hops.length) {
     attempts.push({
@@ -1109,10 +1446,11 @@ async function resolvePage(rawUrl, options = {}) {
     attempts.push({ technique: 'redirect-chain', outcome: 'none', detail: `no redirects; final ${redactUrl(finalUrl)}` });
   }
 
-  const contentType = response.headers.get('content-type') || '';
-  const disposition = response.headers.get('content-disposition') || '';
+  let contentType = response.headers.get('content-type') || '';
+  let disposition = response.headers.get('content-disposition') || '';
   if (isMediaResponse(response, finalUrl) && response.status >= 200 && response.status < 300) {
-    const sizeHeader = response.headers.get('content-length');
+    const sizeHeader = response.headers.get('content-range')?.match(/\/(\d+)$/)?.[1]
+      || response.headers.get('content-length');
     try { await response.body?.cancel(); } catch { /* ignore */ }
     attempts.push({
       technique: 'direct-sniff',
@@ -1134,11 +1472,97 @@ async function resolvePage(rawUrl, options = {}) {
   }
   attempts.push({
     technique: 'direct-sniff',
-    outcome: 'none',
-    detail: `HTTP ${response.status} ${contentType || 'no content-type'} is not media; parsing as page`,
+    outcome: response.status >= 400 ? 'wall' : 'none',
+    detail: `probe -> HTTP ${response.status} ${contentType || 'no content-type'}${response.headers.get('content-range') ? ` content-range ${response.headers.get('content-range')}` : ''}${response.headers.get('accept-ranges') ? ` accept-ranges ${response.headers.get('accept-ranges')}` : ''} is not media`,
   });
 
-  const html = await readTextLimited(response, HTML_LIMIT);
+  if (response.ok && (isZipContentType(contentType) || looksLikeZipUrl(finalUrl, disposition))) {
+    try { await response.body?.cancel(); } catch { /* ignore */ }
+    attempts.push({ technique: 'zip-stream', outcome: 'found', detail: `HTTP ${response.status} ${contentType} ZIP archive; probing entry headers (not parsing as page)` });
+    const zip = await probeZipWorker(finalUrl, { jar, attempts });
+    return {
+      type: 'zip',
+      url: finalUrl,
+      filename: zip.innerFilename,
+      ...(zip.innerSize ? { size: zip.innerSize } : {}),
+      zip,
+      via: 'zip-stream',
+      attempts,
+      hops,
+      subtitles: [],
+      candidates: [{ url: finalUrl, kind: 'file', score: 100, technique: 'zip-stream', techniques: ['zip-stream'], validated: true, filename: zip.innerFilename }],
+    };
+  }
+  if (response.ok && (/^(image|font)\//i.test(contentType) || /application\/(x-rar|x-7z|x-tar|gzip|x-bzip2|pdf)/i.test(contentType))) {
+    const declared = Number(response.headers.get('content-length'));
+    try { await response.body?.cancel(); } catch { /* ignore */ }
+    const reason = `HTTP ${response.status} ${contentType}${Number.isFinite(declared) ? ` (${declared} bytes)` : ''} at ${redactUrl(finalUrl)} is a binary/archive download, not playable media or a page — refusing to read it as page text.`;
+    attempts.push({ technique: 'binary-body', outcome: 'wall', detail: reason });
+    return {
+      type: 'page', url: finalUrl, status: response.status, title: null, captcha: false,
+      walls: [], candidates: [], subtitles: [], forms: [], iframes: [], apiEndpoints: [],
+      buttons: [], wait: null, countdown: null, attempts, hops,
+      httpError: {
+        status: response.status, contentType, bodySnippet: '', code: null, reason,
+        nextAction: 'Paste the original download-page link, or extract the archive and stream the media file directly. (ZIP-wrapped media is handled automatically.)',
+        url: finalUrl,
+      },
+    };
+  }
+
+  let preReadBody = null;
+  if (response.status >= 400 && !initialForm) {
+    // JSON/text error body: diagnose specifically and short-circuit. Running
+    // the HTML extractor ladder over an API error (Pixeldrain 403 JSON) only
+    // produces bogus walls.
+    preReadBody = await readTextLimited(response, 64 * 1024);
+    const isHtml = /text\/html/i.test(contentType) || /^\s*<(?:!doctype|html)/i.test(preReadBody);
+    if (!isHtml) {
+      const described = describeHttpError({
+        status: response.status, contentType, body: preReadBody, url: finalUrl, proxyConfigured: true,
+      });
+      attempts.push({ technique: 'error-body', outcome: 'wall', detail: described.reason });
+      attempts.push({ technique: 'extractor-ladder', outcome: 'none', detail: 'skipped: JSON/text error body, not an HTML page' });
+      return {
+        type: 'page',
+        url: finalUrl,
+        status: response.status,
+        title: null,
+        captcha: false,
+        walls: [],
+        candidates: [],
+        subtitles: [],
+        forms: [],
+        iframes: [],
+        apiEndpoints: [],
+        buttons: [],
+        wait: null,
+        countdown: null,
+        attempts,
+        hops,
+        httpError: {
+          status: response.status,
+          contentType,
+          bodySnippet: bodySnippetOf(preReadBody),
+          code: described.code,
+          reason: described.reason,
+          nextAction: described.nextAction,
+          url: finalUrl,
+        },
+      };
+    }
+  } else if (response.status === 206 && !initialForm) {
+    // Range honoured for a non-media body: probe got 1 byte of a page.
+    try { await response.body?.cancel(); } catch { /* ignore */ }
+    ({ response, finalUrl } = await fetchManual(effectiveUrl, {
+      headers: { 'User-Agent': DESKTOP_UA, Accept: 'text/html,application/xhtml+xml,*/*;q=0.8' },
+      jar, hops,
+    }));
+    contentType = response.headers.get('content-type') || '';
+    disposition = response.headers.get('content-disposition') || '';
+  }
+
+  const html = preReadBody ?? (await readTextLimited(response, HTML_LIMIT));
   const extracted = extractAll(html, finalUrl);
   // Header-based wall signals (e.g. cf-mitigated) supplement body markers.
   const headerWalls = detectWalls('', response.status, Object.fromEntries(response.headers.entries()));

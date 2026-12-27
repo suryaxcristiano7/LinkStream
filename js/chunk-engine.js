@@ -368,11 +368,24 @@ export class ChunkEngine {
           return info;
         }
         const cls = classifyHttpStatus(res.status);
-        try { await res.body?.cancel(); } catch { /* ignore */ }
-        const err = new Error(`${cls.hint} (probe via ${route.via})`);
-        err.status = res.status; err.kind = cls.kind; err.via = route.via;
-        attempts.push({ technique: route.technique, status: res.status, detail: cls.hint });
-        emitLog(log, { stage: 'probe', technique: route.technique, host: hostOf(url), status: 'error', ms, httpStatus: res.status, kind: cls.kind, detail: cls.hint });
+        // Capture the error body snippet (JSON/text): hosts like Pixeldrain
+        // put the real reason there (hotlink_detected, *_captcha_required)
+        // and the diagnosis engine needs it — a bare "403" misdiagnoses.
+        let bodySnippet = '';
+        const errCt = res.headers.get('content-type') || '';
+        if (/json|text/i.test(errCt)) {
+          bodySnippet = (await res.text().catch(() => ''))
+            .replace(/\s+/g, ' ').trim()
+            .replace(/([?&](?:token|key|auth|sign|signature|expires|hash|access_token|api_key)=)[^&\s"'<>]+/gi, '$1REDACTED')
+            .slice(0, 300);
+        } else {
+          try { await res.body?.cancel(); } catch { /* ignore */ }
+        }
+        const detail = bodySnippet ? `${cls.hint} · HTTP ${res.status} ${errCt} body: ${bodySnippet}` : cls.hint;
+        const err = new Error(`${detail} (probe via ${route.via})`);
+        err.status = res.status; err.kind = cls.kind; err.via = route.via; err.bodySnippet = bodySnippet;
+        attempts.push({ technique: route.technique, status: res.status, detail });
+        emitLog(log, { stage: 'probe', technique: route.technique, host: hostOf(url), status: 'error', ms, httpStatus: res.status, kind: cls.kind, bodySnippet, detail });
         lastError = err;
         // A definitive 404/410 won't be fixed by the proxy route either if the
         // direct route actually reached the host — but an IP-bound 403 might,
@@ -397,7 +410,7 @@ export class ChunkEngine {
     throw new Error('probe failed for unknown reason');
   }
 
-  constructor({ fetchUrl, size, filename = 'video', chunkSize = DEFAULT_CHUNK_SIZE, concurrency = 6, log, onProgress, acceptRanges = true, contentType = '', url } = {}) {
+  constructor({ fetchUrl, size, filename = 'video', chunkSize = DEFAULT_CHUNK_SIZE, concurrency = 6, log, onProgress, acceptRanges = true, contentType = '', url, baseOffset = 0 } = {}) {
     if (!fetchUrl) throw new Error('ChunkEngine: fetchUrl required');
     if (!Number.isFinite(size) || size <= 0) throw new Error(`ChunkEngine: bad size ${size}`);
     this.fetchUrl = fetchUrl;
@@ -407,11 +420,14 @@ export class ChunkEngine {
     this.chunkSize = chunkSize;
     this.contentType = contentType;
     this.acceptRanges = acceptRanges;
+    // Stored-ZIP mode: inner media is a byte range of the outer file, so wire
+    // ranges are shifted by baseOffset while storage stays inner-relative.
+    this.baseOffset = baseOffset || 0;
     this.log = log;
     this.onProgress = onProgress;
 
     this.totalChunks = chunkCount(size, chunkSize);
-    this.hash = hashString(`${this.url}|${size}`);
+    this.hash = hashString(this.baseOffset ? `${this.url}|${size}|zip@${this.baseOffset}` : `${this.url}|${size}`);
     this.opfsName = `linkstream-${this.hash}.bin`;
     this.metaKey = `linkstream-bitmap-${this.hash}`;
 
@@ -704,7 +720,7 @@ export class ChunkEngine {
       const t0 = Date.now();
       try {
         const res = await fetch(this.fetchUrl, {
-          headers: { Range: `bytes=${start}-${end - 1}` },
+          headers: { Range: `bytes=${this.baseOffset + start}-${this.baseOffset + end - 1}` },
           credentials: 'omit',
           redirect: 'follow',
           signal: controller.signal,
@@ -723,9 +739,9 @@ export class ChunkEngine {
         }
         const cr = res.headers.get('content-range') || '';
         const m = /bytes\s+(\d+)-(\d+)\/(\d+|\*)/i.exec(cr);
-        if (m && Number(m[1]) !== start) {
+        if (m && Number(m[1]) !== this.baseOffset + start) {
           try { await res.body?.cancel(); } catch { /* ignore */ }
-          const err = new Error(`chunk ${idx}: Content-Range start ${m[1]} != requested ${start}`);
+          const err = new Error(`chunk ${idx}: Content-Range start ${m[1]} != requested ${this.baseOffset + start}`);
           err.kind = 'range-mismatch'; err.retryable = true;
           throw err;
         }

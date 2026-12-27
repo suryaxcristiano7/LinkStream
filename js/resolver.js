@@ -4,6 +4,11 @@
 // this module logs every attempt it reports. No captcha/login/premium/DRM
 // bypass: walls are detected and reported with descriptive errors.
 
+import {
+  parseLocalHeader, parseCentralDirectory, chooseMediaEntry,
+  isZipContentType, looksLikeZipUrl, isMediaFilename,
+} from './zip.js';
+
 const DESKTOP_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const MOBILE_UA =
@@ -267,12 +272,22 @@ export function knownHostTransform(rawUrl) {
     return null;
   }
   if (host === 'pixeldrain.com' || host.endsWith('.pixeldrain.com') || host === 'pixeldrain.dev' || host.endsWith('.pixeldrain.dev')) {
-    const id = u.pathname.match(/^\/u\/([A-Za-z0-9]+)/)?.[1];
-    if (id) {
+    // Viewer /u/{id}, direct /api/file/{id} (what users paste after copying a
+    // download link), and /file/{id} all name the same file. /api/file/{id}/info
+    // and /file/{id}/thumbnail etc. are metadata, not the file — excluded by
+    // anchoring the id to end-of-path.
+    const m = u.pathname.match(/^\/(u|api\/file|file)\/([A-Za-z0-9]+)\/?$/);
+    if (m) {
+      const id = m[2];
       return {
         url: `https://${u.hostname}/api/file/${encodeURIComponent(id)}`,
         technique: 'known-pixeldrain',
-        detail: 'Pixeldrain /u/ page rewritten to /api/file/',
+        detail: m[1] === 'u'
+          ? 'Pixeldrain /u/ page rewritten to /api/file/'
+          : `Pixeldrain /${m[1]}/ direct link recognised as known file candidate`,
+        pixeldrainId: id,
+        infoUrl: `https://${u.hostname}/api/file/${encodeURIComponent(id)}/info`,
+        viewerUrl: `https://${u.hostname}/u/${encodeURIComponent(id)}`,
       };
     }
     return null;
@@ -299,6 +314,71 @@ export function knownHostTransform(rawUrl) {
   return null;
 }
 
+// ------------------------------------------------------- HTTP error bodies
+// A 4xx with a JSON/text body is an API error, not a web page: it must be
+// captured into the log and diagnosed specifically (Pixeldrain error codes),
+// never fed to the HTML extractor ladder where generic wall regexes misfire
+// (e.g. hotlink JSON mentioning "premium" -> bogus premium-required wall).
+export function isJsonErrorBody(contentType = '', body = '') {
+  const ct = String(contentType || '').toLowerCase();
+  if (/json/.test(ct)) return true;
+  const text = String(body || '').trim();
+  if (!text.startsWith('{') && !text.startsWith('[')) return false;
+  try { JSON.parse(text); return true; } catch { return false; }
+}
+
+export function bodySnippetOf(body, limit = 300) {
+  return redactText(String(body ?? '').replace(/\s+/g, ' ').trim()).slice(0, limit);
+}
+
+/**
+ * Specific, actionable description of an HTTP error response.
+ * Returns {code, reason, nextAction} — code is the host's machine error
+ * code when one is recognised (Pixeldrain), else null.
+ */
+export function describeHttpError({ status = 0, contentType = '', body = '', url = '', proxyConfigured = false } = {}) {
+  const text = String(body || '');
+  const snippet = bodySnippetOf(text);
+  const proxyHint = proxyConfigured
+    ? 'Retry via the LinkStream proxy (different IP) — if the proxy route also fails, open the viewer page and solve any captcha there, or wait for the limit to reset.'
+    : 'No proxy is configured: add your proxy URL + token in Settings and retry (the proxy fetches from a different IP, which clears per-IP limits), or open the viewer page and solve any captcha there / wait for the limit to reset.';
+  if (/hotlink_detected/i.test(text)) {
+    return {
+      code: 'hotlink_detected',
+      reason: `Pixeldrain hotlink protection (HTTP ${status} hotlink_detected): Pixeldrain only allows hotlinking/direct embedding for premium accounts, so it refused this request from your IP/session. Body: ${snippet}`,
+      nextAction: proxyHint,
+    };
+  }
+  if (/file_rate_limited_captcha_required/i.test(text)) {
+    return {
+      code: 'file_rate_limited_captcha_required',
+      reason: `Pixeldrain file rate limit (HTTP ${status} file_rate_limited_captcha_required): this file has used its free transfer allowance, so Pixeldrain demands a captcha before more free downloads. Body: ${snippet}`,
+      nextAction: proxyHint,
+    };
+  }
+  if (/ip_download_limited_captcha_required/i.test(text)) {
+    return {
+      code: 'ip_download_limited_captcha_required',
+      reason: `Pixeldrain per-IP daily limit (HTTP ${status} ip_download_limited_captcha_required): your IP has used its free daily transfer allowance (6 GB/day), so Pixeldrain demands a captcha. Body: ${snippet}`,
+      nextAction: proxyHint,
+    };
+  }
+  const generic = {
+    401: 'authentication required — the host wants a login/session for this link',
+    403: 'forbidden — hotlink/referer protection, an expired or IP-bound signed link, or a rate limit',
+    404: 'not found — the file was deleted/moved or the link is mistyped',
+    410: 'gone — the file was deleted',
+    429: 'rate limited — too many requests from this IP',
+  }[status];
+  return {
+    code: null,
+    reason: `HTTP ${status}${contentType ? ` ${contentType}` : ''} from ${redactUrl(url)}${generic ? `: ${generic}` : ''}.${snippet ? ` Body: ${snippet}` : ''}`,
+    nextAction: [401, 403, 429].includes(status)
+      ? proxyHint
+      : 'Check the link on the original page for a fresh URL.',
+  };
+}
+
 // ------------------------------------------------------------------- walls
 export function detectWalls(html = '', status = 0, headers = {}) {
   const text = String(html ?? '');
@@ -311,6 +391,16 @@ export function detectWalls(html = '', status = 0, headers = {}) {
   const add = (type, detail) => {
     if (!walls.some((w) => w.type === type)) walls.push({ type, detail });
   };
+  // JSON API error bodies (e.g. Pixeldrain hotlink/rate-limit responses that
+  // mention "premium"/"captcha" in prose) are not HTML walls — the specific
+  // error code is diagnosed from the body snippet instead. Only a real
+  // Cloudflare mitigation header still counts.
+  if (isJsonErrorBody('', text)) {
+    if (headerText.includes('cf-mitigated')) {
+      add('cloudflare-challenge', 'Cloudflare challenge page detected; not bypassed');
+    }
+    return walls;
+  }
   if (
     headerText.includes('cf-mitigated') ||
     lower.includes('just a moment') ||
@@ -803,6 +893,161 @@ export function extractCandidates(html, baseUrl) {
   return extractAll(html, baseUrl).candidates;
 }
 
+
+// ------------------------------------------------------------- ZIP probing
+const PAGE_CAP_BYTES = 4 * 1024 * 1024;
+
+/** Read a response body as text with a hard cap — never a multi-GB "page". */
+async function readTextCapped(response, cap, say, what) {
+  const declared = Number(response.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > cap) {
+    say(`[wall] page-cap: ${what} declares ${declared} bytes; reading at most ${cap} bytes as page text and aborting the rest`);
+  }
+  if (!response.body?.getReader) {
+    return (await response.text()).slice(0, cap);
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > cap) {
+      chunks.push(value.subarray(0, value.length - (total - cap)));
+      say(`[wall] page-cap: ${what} exceeded ${cap} bytes of page text; aborted body read (binary/huge bodies are never parsed as pages)`);
+      try { await reader.cancel(); } catch { /* ignore */ }
+      break;
+    }
+    chunks.push(value);
+  }
+  const joined = new Uint8Array(Math.min(total, cap));
+  let off = 0;
+  for (const c of chunks) { joined.set(c.subarray(0, joined.length - off), off); off += c.length; }
+  return new TextDecoder('utf-8', { fatal: false }).decode(joined);
+}
+
+async function fetchRangeBytes(fetchImpl, url, start, end) {
+  const res = await fetchImpl(url, {
+    headers: { Range: `bytes=${start}-${end}`, Accept: '*/*' },
+    credentials: 'omit',
+  });
+  if (!res.ok && res.status !== 206) {
+    const ct = res.headers.get('content-type') || '';
+    const body = /json|text/i.test(ct) ? await res.text().catch(() => '') : '';
+    try { await res.body?.cancel(); } catch { /* ignore */ }
+    const err = new Error(`range fetch ${start}-${end} -> HTTP ${res.status} ${ct}${body ? ` body: ${bodySnippetOf(body)}` : ''}`);
+    err.status = res.status;
+    err.bodySnippet = bodySnippetOf(body);
+    throw err;
+  }
+  const total = Number((res.headers.get('content-range') || '').match(/\/(\d+)$/)?.[1])
+    || Number(res.headers.get('content-length')) || null;
+  if (res.status === 200 && total && total > (end - start + 1) * 4 && res.body?.getReader) {
+    // Range ignored on a huge file: read only the window we asked for.
+    const reader = res.body.getReader();
+    const chunks = [];
+    let got = 0;
+    let skip = start;
+    while (got < end - start + 1) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      let chunk = value;
+      if (skip > 0) {
+        const drop = Math.min(skip, chunk.length);
+        skip -= drop;
+        chunk = chunk.subarray(drop);
+      }
+      if (chunk.length) { chunks.push(chunk); got += chunk.length; }
+    }
+    try { await reader.cancel(); } catch { /* ignore */ }
+    const joined = new Uint8Array(Math.min(got, end - start + 1));
+    let off = 0;
+    for (const c of chunks) { joined.set(c.subarray(0, joined.length - off), off); off += c.length; }
+    return { bytes: joined, total, status: res.status, finalUrl: res.url || url };
+  }
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  return { bytes: res.status === 200 ? bytes.subarray(start, end + 1) : bytes, total, status: res.status, finalUrl: res.url || url };
+}
+
+/**
+ * Identify a streaming-ZIP download (GDrive ddl family): parse the first
+ * local header, then the central directory from a tail range, pick the
+ * largest media entry, and resolve its data offset/sizes.
+ */
+export async function probeZip(url, { fetchImpl, say = () => {} } = {}) {
+  const head = await fetchRangeBytes(fetchImpl, url, 0, 8191);
+  const first = parseLocalHeader(head.bytes, 0);
+  if (!first) {
+    throw new Error(`ZIP probe failed: no PK local file header at byte 0 of ${redactUrl(url)} (first bytes are not a zip archive)`);
+  }
+  const outerSize = head.total;
+  say(`[found] zip-detect: PK zip archive${outerSize ? `, outer size ${outerSize} bytes` : ''}; first entry "${first.filename}" method ${first.method}${first.method === 0 ? ' (stored)' : first.method === 8 ? ' (deflate)' : ''}${first.hasDataDescriptor ? ', data descriptor' : ''}, data offset ${first.dataOffset}`);
+
+  let entry = null;
+  let entryCount = 1;
+  if (outerSize && outerSize > 22) {
+    try {
+      const tailLen = Math.min(outerSize, 256 * 1024);
+      const tailStart = outerSize - tailLen;
+      const tail = await fetchRangeBytes(fetchImpl, url, tailStart, outerSize - 1);
+      let cd = parseCentralDirectory(tail.bytes, tailStart);
+      if (cd && !cd.cdInTail && cd.cdOffset != null) {
+        const cdBytes = await fetchRangeBytes(fetchImpl, url, cd.cdOffset, cd.cdOffset + Math.min(cd.cdSize, 1024 * 1024) - 1);
+        cd = parseCentralDirectory(
+          // Re-frame: CD bytes followed by a synthetic EOCD pointing at them.
+          (() => {
+            const eocd = new Uint8Array(22);
+            const dv = new DataView(eocd.buffer);
+            dv.setUint32(0, 0x06054b50, true);
+            dv.setUint16(10, cd.totalEntries > 0xffff ? 0xffff : cd.totalEntries, true);
+            dv.setUint32(12, cd.cdSize, true);
+            dv.setUint32(16, cd.cdOffset, true);
+            const joined = new Uint8Array(cdBytes.bytes.length + 22);
+            joined.set(cdBytes.bytes, 0);
+            joined.set(eocd, cdBytes.bytes.length);
+            return joined;
+          })(),
+          cd.cdOffset,
+        );
+      }
+      if (cd?.entries?.length) {
+        entryCount = cd.entries.length;
+        entry = chooseMediaEntry(cd.entries);
+        say(`[found] zip-central-directory: ${entryCount} entr${entryCount === 1 ? 'y' : 'ies'}; chose "${entry.filename}" (largest media entry, method ${entry.method}, compressed ${entry.compressedSize ?? 'unknown'}, inner ${entry.uncompressedSize ?? 'unknown'} bytes)`);
+      } else {
+        say('[none] zip-central-directory: no readable central directory in tail range; using first local entry');
+      }
+    } catch (err) {
+      say(`[error] zip-central-directory: ${err?.message || err}; using first local entry`);
+    }
+  }
+
+  let chosen = first;
+  let dataOffset = first.dataOffset;
+  if (entry && entry.localHeaderOffset > 0) {
+    const local = await fetchRangeBytes(fetchImpl, url, entry.localHeaderOffset, entry.localHeaderOffset + 8191);
+    const parsed = parseLocalHeader(local.bytes, 0);
+    if (!parsed) throw new Error(`ZIP probe failed: entry "${entry.filename}" local header unreadable at offset ${entry.localHeaderOffset}`);
+    chosen = parsed;
+    dataOffset = entry.localHeaderOffset + parsed.dataOffset;
+  }
+  const innerFilename = entry?.filename || first.filename;
+  const method = entry?.method ?? first.method;
+  const compressedSize = entry?.compressedSize ?? first.compressedSize ?? null;
+  const innerSize = entry?.uncompressedSize ?? first.uncompressedSize ?? null;
+  if (!isMediaFilename(innerFilename)) {
+    throw new Error(`ZIP archive contains no media entry (chose "${innerFilename}"); entries are not playable video/audio`);
+  }
+  if (method !== 0 && method !== 8) {
+    throw new Error(`ZIP entry "${innerFilename}" uses compression method ${method} (only stored=0 and deflate=8 are supported)`);
+  }
+  say(`[found] zip-entry: "${innerFilename}" method ${method === 0 ? '0 stored — parallel chunk engine with offset shift, full seek' : '8 deflate — sequential single-connection inflate, seek inside inflated portion only'}; data offset ${dataOffset}; inner size ${innerSize ?? 'unknown until inflated'}; compressed ${compressedSize ?? 'unknown'}`);
+  return {
+    method, innerFilename, innerSize, compressedSize, dataOffset, outerSize, entryCount,
+  };
+}
+
 // ------------------------------------------------------------- public API
 export function filenameFromUrl(url, disposition) {
   if (disposition) {
@@ -831,7 +1076,8 @@ function resultFromCandidate(candidate, extra = {}) {
   return {
     type: candidate.kind || mediaKind(candidate.url) || 'file',
     url: candidate.url,
-    filename: filenameFromUrl(candidate.url),
+    filename: extra.filename || candidate.filename || filenameFromUrl(candidate.url),
+    ...(extra.size || candidate.size ? { size: extra.size || candidate.size } : {}),
     candidates: extra.candidates || [candidate],
     via: candidate.technique || extra.via || 'candidate',
     subtitles: extra.subtitles || [],
@@ -874,6 +1120,95 @@ export async function resolveLink(input, options = {}) {
   say(`[found] input: resolving ${redactUrl(url)}${base ? ` via proxy ${base}` : ' without a proxy'}`);
 
   const known = knownHostTransform(url);
+  if (known?.pixeldrainId) {
+    // Known direct candidate: validate it (info + 1-byte range probe) instead
+    // of trusting the URL pattern. Direct first even when a proxy is set —
+    // Pixeldrain serves CORS * + Range when it is not rate-limiting this IP.
+    // On 401/403/429 (hotlink / captcha rate limits are per-IP) retry through
+    // the proxy before declaring failure.
+    say(`[found] ${known.technique}: ${known.detail} -> ${redactUrl(known.url)}`);
+    const attempts = [{ technique: known.technique, outcome: 'found', detail: known.detail }];
+    let info = null;
+    try {
+      const infoRes = await fetchImpl(known.infoUrl, { headers: { Accept: 'application/json' } });
+      const infoText = await infoRes.text().catch(() => '');
+      if (infoRes.ok) {
+        try { info = JSON.parse(infoText); } catch { info = null; }
+      }
+      if (info && info.success !== false && (info.name || info.size)) {
+        say(`[found] known-pixeldrain-info: ${info.name || '(unnamed)'}${info.size ? ` · ${info.size} bytes` : ''}${info.mime_type ? ` · ${info.mime_type}` : ''}`);
+        attempts.push({ technique: 'known-pixeldrain-info', outcome: 'found', detail: `${info.name || ''} ${info.size || ''} ${info.mime_type || ''}`.trim() });
+      } else {
+        say(`[none] known-pixeldrain-info: HTTP ${infoRes.status} ${bodySnippetOf(infoText, 160)}`);
+        attempts.push({ technique: 'known-pixeldrain-info', outcome: 'none', detail: `HTTP ${infoRes.status} ${bodySnippetOf(infoText, 160)}` });
+        info = null;
+      }
+    } catch (err) {
+      say(`[error] known-pixeldrain-info: ${err?.message || err} (continuing to range probe)`);
+      attempts.push({ technique: 'known-pixeldrain-info', outcome: 'error', detail: String(err?.message || err) });
+    }
+
+    let probeError = null;
+    try {
+      let probeRes = await fetchImpl(known.url, {
+        headers: { Range: 'bytes=0-0', Accept: '*/*' },
+        credentials: 'omit',
+      });
+      if (probeRes.status === 405 || probeRes.status === 501) {
+        say(`[none] known-pixeldrain-probe: range GET -> HTTP ${probeRes.status}; trying HEAD variant`);
+        try { await probeRes.body?.cancel(); } catch { /* ignore */ }
+        probeRes = await fetchImpl(known.url, { method: 'HEAD', credentials: 'omit' });
+      }
+      const pct = probeRes.headers.get('content-type') || '';
+      const pcr = probeRes.headers.get('content-range') || '';
+      const par = probeRes.headers.get('accept-ranges') || '';
+      const pdisp = probeRes.headers.get('content-disposition') || '';
+      say(`[${probeRes.ok ? 'found' : 'wall'}] known-pixeldrain-probe: Range bytes=0-0 -> HTTP ${probeRes.status} ${pct || 'no content-type'}${pcr ? ` · content-range ${pcr}` : ''}${par ? ` · accept-ranges ${par}` : ''}`);
+      if (probeRes.ok && (/^(video|audio)\//i.test(pct) || /octet-stream|matroska|mp4|webm|mpegurl|dash/i.test(pct) || /attachment/i.test(pdisp) || probeRes.status === 206)) {
+        try { await probeRes.body?.cancel(); } catch { /* ignore */ }
+        const rangeTotal = Number(pcr.match(/\/(\d+)$/)?.[1]) || null;
+        const candidate = {
+          url: known.url,
+          kind: 'file',
+          score: 100,
+          technique: known.technique,
+          techniques: [known.technique],
+          validated: true,
+          ...(info?.name ? { filename: info.name } : {}),
+          ...(info?.size || rangeTotal ? { size: info?.size || rangeTotal } : {}),
+        };
+        attempts.push({ technique: 'known-pixeldrain-probe', outcome: 'found', detail: `HTTP ${probeRes.status} ${pct} ${pcr}`.trim() });
+        return resultFromCandidate(candidate, { via: known.technique, attempts });
+      }
+      const body = await probeRes.text().catch(() => '');
+      const described = describeHttpError({
+        status: probeRes.status, contentType: pct, body, url: known.url, proxyConfigured: Boolean(base),
+      });
+      say(`[wall] known-pixeldrain-probe: ${described.reason}`);
+      attempts.push({ technique: 'known-pixeldrain-probe', outcome: 'wall', detail: described.reason });
+      probeError = new Error(`${described.reason} Next: ${described.nextAction} Viewer page: ${known.viewerUrl}`);
+      probeError.status = probeRes.status;
+      probeError.bodySnippet = bodySnippetOf(body);
+      probeError.code = described.code;
+      probeError.attempts = attempts;
+    } catch (err) {
+      if (err && err.status) {
+        probeError = err;
+      } else {
+        say(`[error] known-pixeldrain-probe: direct fetch failed (${err?.message || err}) — likely CORS/network`);
+        attempts.push({ technique: 'known-pixeldrain-probe', outcome: 'error', detail: String(err?.message || err) });
+        probeError = new Error(
+          `Could not probe Pixeldrain file directly (${err?.message || err}) — CORS or network blocked it.${base ? '' : ' No proxy is configured: add your proxy URL + token in Settings and retry.'} Viewer page: ${known.viewerUrl}`,
+        );
+        probeError.attempts = attempts;
+      }
+    }
+    if (base && (!probeError.status || [401, 403, 429].includes(probeError.status))) {
+      say(`[found] proxy-retry: direct Pixeldrain candidate failed${probeError.status ? ` with HTTP ${probeError.status}` : ''}; retrying resolve through the proxy (different IP) before giving up`);
+      return proxyResolve(url, null, false);
+    }
+    throw probeError;
+  }
   if (known?.url && !base) {
     say(`[found] ${known.technique}: ${known.detail} -> ${redactUrl(known.url)}`);
     const candidate = {
@@ -936,6 +1271,22 @@ export async function resolveLink(input, options = {}) {
     }
     logAttempts(data.attempts || []);
 
+    if (data.type === 'zip' && data.zip) {
+      say(`[found] proxy-zip: ZIP entry "${data.zip.innerFilename}" method ${data.zip.method} at ${redactUrl(data.url)}`);
+      return {
+        type: 'zip',
+        url: data.url,
+        filename: data.filename || data.zip.innerFilename,
+        ...(data.zip.innerSize ? { size: data.zip.innerSize } : {}),
+        zip: data.zip,
+        candidates: data.candidates?.length ? data.candidates : [{ url: data.url, kind: 'file', score: 100, technique: 'zip-stream', techniques: ['zip-stream'], validated: true }],
+        via: 'zip-stream',
+        subtitles: data.subtitles || [],
+        attempts: data.attempts || [],
+        hops: data.hops || [],
+      };
+    }
+
     if (data.type === 'file') {
       const kind = mediaKind(data.url) || (/mpegurl/i.test(data.contentType || '') ? 'hls' : /dash/i.test(data.contentType || '') ? 'dash' : 'file');
       say(`[found] proxy-file: ${kind} at ${redactUrl(data.url)} via ${data.via || 'proxy'}`);
@@ -989,6 +1340,14 @@ export async function resolveLink(input, options = {}) {
       };
     }
 
+    if (data.httpError) {
+      const err = new Error(`${data.httpError.reason} Next: ${data.httpError.nextAction}`);
+      err.status = data.httpError.status;
+      err.bodySnippet = data.httpError.bodySnippet;
+      err.code = data.httpError.code || null;
+      err.attempts = data.attempts || [];
+      throw err;
+    }
     const wallText = (data.walls || []).map((w) => `${w.type}: ${w.detail}`).join('; ');
     if (data.captcha || wallText) {
       throw new Error(
@@ -1011,6 +1370,29 @@ export async function resolveLink(input, options = {}) {
     }
     visited.add(pageUrl);
     let response;
+    let preReadBody = null; // body already consumed by the probe/error path
+    const mediaResult = (res, finalUrl, contentType, disposition) => {
+      const kind = mediaKind(finalUrl) || (/mpegurl/i.test(contentType) ? 'hls' : /dash/i.test(contentType) ? 'dash' : 'file');
+      const candidate = { url: finalUrl, kind, score: 100, technique: 'direct-sniff', techniques: ['direct-sniff'], validated: true };
+      return {
+        result: {
+          type: kind,
+          url: finalUrl,
+          filename: filenameFromUrl(finalUrl, disposition),
+          candidates: [candidate],
+          via: 'direct-sniff',
+          subtitles: [],
+          attempts: [{ technique: 'direct-sniff', outcome: 'found', detail: `HTTP ${res.status} ${contentType}` }],
+        },
+        candidates: [candidate],
+        subtitles: [],
+        attempts: [],
+        walls: [],
+        forms: [],
+      };
+    };
+    const isMediaType = (ct, disposition) =>
+      /^(video|audio)\//i.test(ct) || /mpegurl|dash\+xml|octet-stream|x-matroska/i.test(ct) || /attachment/i.test(disposition);
     try {
       if (form) {
         const method = (form.method || 'POST').toUpperCase();
@@ -1027,35 +1409,65 @@ export async function resolveLink(input, options = {}) {
           });
         }
       } else {
-        say(`[found] direct-fetch: GET ${redactUrl(pageUrl)} (depth ${depth})`);
+        // Direct-sniff probe: 1-byte Range GET, never a bare full GET — the URL
+        // may be a multi-GB media file. HEAD is the fallback variant when the
+        // host rejects Range probes (405/501).
+        say(`[found] direct-fetch: range probe GET ${redactUrl(pageUrl)} (Range: bytes=0-0, depth ${depth})`);
         response = await fetchImpl(pageUrl, {
-          headers: { Accept: 'text/html,application/xhtml+xml,video/*,audio/*,*/*;q=0.8' },
+          headers: { Range: 'bytes=0-0', Accept: 'text/html,application/xhtml+xml,video/*,audio/*,*/*;q=0.8' },
+          credentials: 'omit',
         });
+        if (response.status === 405 || response.status === 501) {
+          say(`[none] direct-sniff: range probe -> HTTP ${response.status}; trying HEAD variant`);
+          try { await response.body?.cancel(); } catch { /* ignore */ }
+          const headRes = await fetchImpl(pageUrl, { method: 'HEAD', credentials: 'omit' });
+          const hct = headRes.headers.get('content-type') || '';
+          const hdisp = headRes.headers.get('content-disposition') || '';
+          say(`[${headRes.ok ? 'found' : 'none'}] direct-sniff: HEAD -> HTTP ${headRes.status} ${hct || 'no content-type'}`);
+          if (headRes.ok && isMediaType(hct, hdisp)) {
+            return mediaResult(headRes, headRes.url || pageUrl, hct, hdisp);
+          }
+          // Not media per HEAD: fetch the page body (a page, not media).
+          response = await fetchImpl(pageUrl, {
+            headers: { Accept: 'text/html,application/xhtml+xml,*/*;q=0.8' },
+            credentials: 'omit',
+          });
+        }
       }
     } catch (err) {
       throw new Error(
-        `CORS blocked and no proxy configured: the browser could not fetch ${redactUrl(pageUrl)} (${err?.message || err}). Configure the LinkStream Worker proxy in Settings, or paste a direct file/stream link instead.`,
+        `CORS blocked and no proxy configured: the browser could not fetch ${redactUrl(pageUrl)} (${err?.message || err}). Add your proxy URL + token in Settings and retry, or paste a direct file/stream link instead.`,
       );
     }
     const finalUrl = response.url || pageUrl;
     const contentType = response.headers.get('content-type') || '';
     const disposition = response.headers.get('content-disposition') || '';
-    if (
-      response.ok &&
-      (/^(video|audio)\//i.test(contentType) || /mpegurl|dash\+xml|octet-stream/i.test(contentType) || /attachment/i.test(disposition))
-    ) {
-      say(`[found] direct-sniff: HTTP ${response.status} ${contentType} at ${redactUrl(finalUrl)}`);
-      const kind = mediaKind(finalUrl) || (/mpegurl/i.test(contentType) ? 'hls' : /dash/i.test(contentType) ? 'dash' : 'file');
-      const candidate = { url: finalUrl, kind, score: 100, technique: 'direct-sniff', techniques: ['direct-sniff'], validated: true };
+    const contentRange = response.headers.get('content-range') || '';
+    const acceptRanges = response.headers.get('accept-ranges') || '';
+    say(`[${response.ok ? 'found' : 'wall'}] direct-sniff: probe -> HTTP ${response.status} ${contentType || 'no content-type'}${contentRange ? ` · content-range ${contentRange}` : ''}${acceptRanges ? ` · accept-ranges ${acceptRanges}` : ''} at ${redactUrl(finalUrl)}`);
+    if (response.ok && (isZipContentType(contentType) || looksLikeZipUrl(finalUrl, disposition))) {
+      // Streaming-ZIP download (GDrive ddl family): NEVER read the archive
+      // body as a page. Cancel the probe body and parse headers via small
+      // range fetches instead.
+      try { await response.body?.cancel(); } catch { /* ignore */ }
+      say(`[found] zip-detect: HTTP ${response.status} ${contentType || 'no content-type'} looks like a ZIP archive; probing entry headers (not parsing as page)`);
+      const zip = await probeZip(finalUrl, { fetchImpl, say });
+      const candidate = {
+        url: finalUrl, kind: 'file', score: 100, technique: 'zip-stream',
+        techniques: ['zip-stream'], validated: true, filename: zip.innerFilename,
+        ...(zip.innerSize ? { size: zip.innerSize } : {}),
+      };
       return {
         result: {
-          type: kind,
+          type: 'zip',
           url: finalUrl,
-          filename: filenameFromUrl(finalUrl, disposition),
+          filename: zip.innerFilename,
+          ...(zip.innerSize ? { size: zip.innerSize } : {}),
+          zip,
           candidates: [candidate],
-          via: 'direct-sniff',
+          via: 'zip-stream',
           subtitles: [],
-          attempts: [{ technique: 'direct-sniff', outcome: 'found', detail: `HTTP ${response.status} ${contentType}` }],
+          attempts: [{ technique: 'zip-stream', outcome: 'found', detail: `method ${zip.method} entry "${zip.innerFilename}" data offset ${zip.dataOffset}` }],
         },
         candidates: [candidate],
         subtitles: [],
@@ -1064,8 +1476,78 @@ export async function resolveLink(input, options = {}) {
         forms: [],
       };
     }
+    if (response.ok && isMediaType(contentType, disposition)) {
+      try { await response.body?.cancel(); } catch { /* never download the file to sniff it */ }
+      return mediaResult(response, finalUrl, contentType, disposition);
+    }
+    if (response.ok && /^(image|font)\//i.test(contentType) ||
+        response.ok && /application\/(x-rar|x-7z|x-tar|gzip|x-bzip2|pdf|vnd\.microsoft|octet-stream)/i.test(contentType) && !mediaKind(finalUrl)) {
+      // Known binary/archive body: short-circuit with a diagnosis instead of
+      // reading gigabytes as "page text" (the 2.74 GB zip-as-page failure).
+      const declared = Number(response.headers.get('content-length'));
+      try { await response.body?.cancel(); } catch { /* ignore */ }
+      const reason = `HTTP ${response.status} ${contentType}${Number.isFinite(declared) ? ` (${declared} bytes)` : ''} at ${redactUrl(finalUrl)} is a binary/archive download, not a playable media file or page — refusing to read it as page text.`;
+      say(`[wall] binary-body: ${reason}`);
+      return {
+        status: response.status,
+        candidates: [], subtitles: [], walls: [], forms: [],
+        attempts: [{ technique: 'binary-body', outcome: 'wall', detail: reason }],
+        httpError: {
+          status: response.status, contentType, bodySnippet: '', code: null,
+          reason,
+          nextAction: 'Paste the original download-page link so LinkStream can resolve the real media file, or extract the archive and stream the media file directly. (ZIP-wrapped media is handled automatically.)',
+          url: finalUrl,
+        },
+      };
+    }
+    if (response.status >= 400) {
+      // Capture the error body: JSON/text errors are diagnosed specifically
+      // and short-circuit — running the HTML extractor ladder over an API
+      // error body only produces bogus walls (the Pixeldrain 403 case).
+      preReadBody = (await response.text().catch(() => '')).slice(0, 64 * 1024);
+      const isHtml = /text\/html/i.test(contentType) || /^\s*<(?:!doctype|html)/i.test(preReadBody);
+      if (!isHtml) {
+        const described = describeHttpError({
+          status: response.status, contentType, body: preReadBody, url: finalUrl, proxyConfigured: Boolean(base),
+        });
+        say(`[wall] error-body: ${described.reason}`);
+        say(`[none] extractor-ladder: skipped — HTTP ${response.status} ${contentType || 'no content-type'} error body is not an HTML page`);
+        return {
+          status: response.status,
+          candidates: [],
+          subtitles: [],
+          attempts: [
+            { technique: 'direct-sniff', outcome: 'wall', detail: `HTTP ${response.status} ${contentType}` },
+            { technique: 'error-body', outcome: 'wall', detail: described.reason },
+            { technique: 'extractor-ladder', outcome: 'none', detail: 'skipped: JSON/text error body, not an HTML page' },
+          ],
+          walls: [],
+          forms: [],
+          httpError: {
+            status: response.status,
+            contentType,
+            bodySnippet: bodySnippetOf(preReadBody),
+            code: described.code,
+            reason: described.reason,
+            nextAction: described.nextAction,
+            url: finalUrl,
+          },
+        };
+      }
+      // HTML error page (challenge/wall): fall through to extraction on it.
+    } else if (response.status === 206 && !form) {
+      // Range was honoured for a non-media body: the probe got 1 byte of a
+      // page. Fetch the full page (pages are small; media never reaches here).
+      try { await response.body?.cancel(); } catch { /* ignore */ }
+      say(`[found] direct-fetch: probe says page (HTTP 206 ${contentType || 'no content-type'}); fetching full page`);
+      response = await fetchImpl(pageUrl, {
+        headers: { Accept: 'text/html,application/xhtml+xml,*/*;q=0.8' },
+        credentials: 'omit',
+      });
+      preReadBody = null;
+    }
     say(`[none] direct-sniff: HTTP ${response.status} ${contentType || 'no content-type'} is not media; parsing as page`);
-    const html = (await response.text()).slice(0, 2 * 1024 * 1024);
+    const html = preReadBody ?? (await readTextCapped(response, PAGE_CAP_BYTES, say, redactUrl(finalUrl)));
     const extracted = extractAll(html, finalUrl);
     if (known?.apiUrl && depth === 0 && !extracted.apiEndpoints.includes(known.apiUrl)) {
       extracted.apiEndpoints.unshift(known.apiUrl);
@@ -1200,6 +1682,14 @@ export async function resolveLink(input, options = {}) {
       wait: page.wait || null,
       title: page.title || null,
     });
+  }
+  if (page.httpError) {
+    const err = new Error(`${page.httpError.reason} Next: ${page.httpError.nextAction}`);
+    err.status = page.httpError.status;
+    err.bodySnippet = page.httpError.bodySnippet;
+    err.code = page.httpError.code;
+    err.attempts = page.attempts || [];
+    throw err;
   }
   const wallText = (page.walls || []).map((w) => `${w.type}: ${w.detail}`).join('; ');
   if (page.captcha || wallText) {

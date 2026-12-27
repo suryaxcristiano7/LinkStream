@@ -162,3 +162,181 @@ test('pixeldrain.dev viewer rewrites to api file on same host', async () => {
   const r = knownHostTransform('https://pixeldrain.dev/u/drEDMf8v');
   assert.equal(r.url, 'https://pixeldrain.dev/api/file/drEDMf8v');
 });
+
+// --- v1.0.1 regressions: Surya's Pixeldrain phone log (2026-12-28) ---
+const PD_403 = (code) => JSON.stringify({
+  success: false, value: code,
+  message: 'Hotlinking is only available for premium users. Upgrade to premium to continue.',
+});
+
+test('known-host: Pixeldrain /api/file/{id} and /file/{id} recognised, /info excluded', async () => {
+  const { knownHostTransform } = await import('../js/resolver.js');
+  for (const u of [
+    'https://pixeldrain.dev/api/file/drEDMf8v',
+    'https://pixeldrain.dev/file/drEDMf8v',
+    'https://pixeldrain.com/u/drEDMf8v',
+  ]) {
+    const r = knownHostTransform(u);
+    assert.match(r.url, /\/api\/file\/drEDMf8v$/, u);
+    assert.equal(r.pixeldrainId, 'drEDMf8v');
+    assert.match(r.infoUrl, /\/api\/file\/drEDMf8v\/info$/);
+    assert.match(r.viewerUrl, /\/u\/drEDMf8v$/);
+  }
+  assert.equal(knownHostTransform('https://pixeldrain.dev/api/file/drEDMf8v/info'), null);
+  assert.equal(knownHostTransform('https://pixeldrain.dev/file/drEDMf8v/thumbnail'), null);
+});
+
+test('resolveLink Pixeldrain direct: info + range probe validate, name/size surfaced', async () => {
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    calls.push({ url: String(url), init });
+    if (String(url).endsWith('/info')) {
+      return new Response(JSON.stringify({
+        success: true, name: 'Movie.2026.1080p.mkv', size: 3516573052, mime_type: 'video/matroska',
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    assert.equal(init.headers.Range, 'bytes=0-0', 'probe must be a 1-byte range request, never bare GET');
+    return new Response(new Uint8Array([0x1a]), {
+      status: 206,
+      headers: {
+        'content-type': 'video/matroska',
+        'content-range': 'bytes 0-0/3516573052',
+        'accept-ranges': 'bytes',
+      },
+    });
+  };
+  const logs = [];
+  const result = await resolveLink('https://pixeldrain.dev/api/file/drEDMf8v', {
+    fetchImpl, log: (m) => logs.push(m),
+  });
+  assert.equal(result.type, 'file');
+  assert.equal(result.filename, 'Movie.2026.1080p.mkv');
+  assert.equal(result.size, 3516573052);
+  assert.equal(result.candidates[0].validated, true);
+  assert.ok(logs.some((l) => l.includes('known-pixeldrain-info') && l.includes('Movie.2026')));
+  assert.ok(logs.some((l) => l.includes('known-pixeldrain-probe') && l.includes('206')));
+});
+
+for (const [code, pattern] of [
+  ['hotlink_detected', /hotlink protection.*hotlink_detected/],
+  ['file_rate_limited_captcha_required', /file rate limit.*file_rate_limited_captcha_required/],
+  ['ip_download_limited_captcha_required', /per-IP daily limit.*ip_download_limited_captcha_required/],
+]) {
+  test(`resolveLink Pixeldrain 403 ${code}: specific diagnosis, no ladder, settings hint`, async () => {
+    const fetchImpl = async (url) => {
+      if (String(url).endsWith('/info')) {
+        return new Response(JSON.stringify({ success: true, name: 'M.mkv', size: 10, mime_type: 'video/matroska' }),
+          { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      return new Response(PD_403(code), { status: 403, headers: { 'content-type': 'application/json' } });
+    };
+    const logs = [];
+    await assert.rejects(
+      () => resolveLink('https://pixeldrain.dev/api/file/drEDMf8v', { fetchImpl, log: (m) => logs.push(m) }),
+      (err) => {
+        assert.match(err.message, pattern);
+        assert.match(err.message, /add your proxy URL \+ token in Settings/);
+        assert.doesNotMatch(err.message, /premium-required/);
+        assert.equal(err.status, 403);
+        assert.equal(err.code, code);
+        assert.match(err.bodySnippet, new RegExp(code));
+        return true;
+      },
+    );
+    assert.ok(!logs.some((l) => l.includes('generic-media-regex')), 'extractor ladder must not run');
+    assert.ok(logs.some((l) => l.includes(code)), 'error code must be in the log');
+  });
+}
+
+test('resolveLink Pixeldrain 403 with proxy configured: retries via proxy', async () => {
+  const logs = [];
+  const fetchImpl = async (url) => {
+    const u = String(url);
+    if (u.startsWith('https://worker.example.com/resolve')) {
+      return new Response(JSON.stringify({
+        type: 'file', url: 'https://pixeldrain.dev/api/file/drEDMf8v',
+        contentType: 'video/matroska', filename: 'M.mkv', via: 'known-pixeldrain',
+        attempts: [], hops: [], candidates: [], subtitles: [],
+      }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    if (u.endsWith('/info')) {
+      return new Response(JSON.stringify({ success: true, name: 'M.mkv', size: 10 }),
+        { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response(PD_403('ip_download_limited_captcha_required'),
+      { status: 403, headers: { 'content-type': 'application/json' } });
+  };
+  const result = await resolveLink('https://pixeldrain.dev/api/file/drEDMf8v', {
+    proxyBase: 'https://worker.example.com', token: 'tok', fetchImpl, log: (m) => logs.push(m),
+  });
+  assert.equal(result.type, 'file');
+  assert.equal(result.filename, 'M.mkv');
+  assert.ok(logs.some((l) => l.includes('proxy-retry')), 'transition must be logged');
+});
+
+test('resolveLink unknown URL 403 JSON: short-circuits, snippet logged, no ladder', async () => {
+  const logs = [];
+  const fetchImpl = async (url, init = {}) => {
+    assert.equal(init.headers.Range, 'bytes=0-0', 'direct-sniff must range-probe first');
+    return new Response(PD_403('hotlink_detected'), { status: 403, headers: { 'content-type': 'application/json' } });
+  };
+  await assert.rejects(
+    () => resolveLink('https://cdn.example.com/get?id=9', { fetchImpl, log: (m) => logs.push(m) }),
+    /hotlink protection/,
+  );
+  assert.ok(logs.some((l) => l.includes('extractor-ladder: skipped')));
+  assert.ok(!logs.some((l) => l.includes('og-video')));
+});
+
+test('resolveLink range probe: 206 HTML page re-fetched in full and extracted', async () => {
+  let calls = 0;
+  const fetchImpl = async (url, init = {}) => {
+    calls++;
+    if (init.headers?.Range) {
+      return new Response('<', {
+        status: 206,
+        headers: { 'content-type': 'text/html', 'content-range': 'bytes 0-0/120' },
+      });
+    }
+    return new Response('<html><body><video src="https://cdn.example.com/a.mp4"></video></body></html>',
+      { status: 200, headers: { 'content-type': 'text/html' } });
+  };
+  const result = await resolveLink('https://site.example/watch', { fetchImpl });
+  assert.equal(result.url, 'https://cdn.example.com/a.mp4');
+  assert.equal(calls, 2);
+});
+
+test('resolveLink range probe: media 206 sniffed without downloading body', async () => {
+  const fetchImpl = async (url, init = {}) => {
+    assert.equal(init.headers.Range, 'bytes=0-0');
+    return new Response(new Uint8Array([0]), {
+      status: 206,
+      headers: { 'content-type': 'video/x-matroska', 'content-range': 'bytes 0-0/999' },
+    });
+  };
+  const result = await resolveLink('https://cdn.example.com/get?id=1', { fetchImpl });
+  assert.equal(result.type, 'file');
+  assert.equal(result.via, 'direct-sniff');
+});
+
+test('wall-detect: JSON error body mentioning premium is not a premium wall', async () => {
+  const { detectWalls, extractAll } = await import('../js/resolver.js');
+  assert.deepEqual(detectWalls(PD_403('hotlink_detected'), 403), []);
+  const out = extractAll(PD_403('hotlink_detected'), 'https://pixeldrain.dev/api/file/x');
+  assert.ok(!out.walls.some((w) => w.type === 'premium-required'));
+  // Real HTML premium wall still detected.
+  assert.ok(detectWalls('<p>Premium only. Upgrade to premium.</p>').some((w) => w.type === 'premium-required'));
+});
+
+test('describeHttpError: generic 403 JSON keeps snippet, redacts tokens', async () => {
+  const { describeHttpError } = await import('../js/resolver.js');
+  const d = describeHttpError({
+    status: 403, contentType: 'application/json',
+    body: '{"error":"denied","link":"https://x.example/f?token=sekret123"}',
+    url: 'https://x.example/f?token=sekret123', proxyConfigured: false,
+  });
+  assert.equal(d.code, null);
+  assert.match(d.reason, /HTTP 403/);
+  assert.ok(!d.reason.includes('sekret123'));
+  assert.match(d.nextAction, /add your proxy URL \+ token in Settings/);
+});

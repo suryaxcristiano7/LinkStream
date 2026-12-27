@@ -24,17 +24,28 @@ Cloudflare Worker (resolver + Range proxy). Video bytes never touch GitHub.
    requests (AIMD), priority scheduler (urgent/seek > playhead window >
    sequential fill to 100%), OPFS storage (IndexedDB/memory fallback, labelled),
    resume bitmap across reloads, retries only where they can help.
-3. **WASM player** (`js/player.js`): Mediabunny demux over the chunk engine →
+3. **ZIP-stream mode** (`js/zip.js` + `js/zip-stream.js`): GDrive ddl-worker
+   links serve a real streaming ZIP around the media (`application/x-zip`).
+   The resolver parses the local header + central directory via small range
+   fetches and picks the largest media entry. **Stored (method 0):** inner
+   file is a byte range of the outer file → parallel chunk engine with offset
+   shift, full seek. **Deflate (method 8):** sequential single-connection
+   inflate into chunk storage, playback from the growing file — honest
+   ceilings: no parallel speed boost is possible, seek-ahead is limited to
+   the inflated portion (buffering-until-inflated), interrupted inflation
+   restarts from byte 0. Archive/binary bodies are never read as page text;
+   page reads are capped at 4 MiB.
+4. **WASM player** (`js/player.js`): Mediabunny demux over the chunk engine →
    mode ladder MSE-remux (fragmented MP4, audio transcode via WASM
    AC3/EAC3/DTS/TrueHD decoders + WASM AAC encoder) → WebCodecs hardware
    decode to canvas → direct `<video>` → VLC/MX intents. Multi-audio switching,
    embedded ASS (JASSUB/libass WASM + embedded fonts) and SRT/VTT subtitles,
    HLS via hls.js. Codec capability panel probes the device (HEVC Main/Main10
    WebCodecs, WASM SIMD/threads, OPFS quota…).
-4. **Service worker** (`sw.js`): injects COOP/COEP (`credentialless`) so
+5. **Service worker** (`sw.js`): injects COOP/COEP (`credentialless`) so
    SharedArrayBuffer/WASM threads work on GitHub Pages; serves
    `/__stream/<id>` 206 ranges from OPFS.
-5. **Diagnosis** (`js/diagnose.js`): structured log of every stage/technique;
+6. **Diagnosis** (`js/diagnose.js`): structured log of every stage/technique;
    on failure a summary card ranks the likely reason (Cloudflare/CAPTCHA wall,
    Pixeldrain `hotlink_detected` / `*_rate_limited_captcha_required`, expired
    IP-bound token, CORS, no-Range, HTML interstitial, HEVC Main10 not exposed,
@@ -43,7 +54,9 @@ Cloudflare Worker (resolver + Range proxy). Video bytes never touch GitHub.
 
 Vendored libraries (exact versions, licenses in `vendor/licenses/`):
 mediabunny 1.66.8 (+ ac3/dts/truehd/aac-encoder WASM extensions, lazy-loaded
-per codec), hls.js 1.7.5, jassub 2.5.39, matroska-subtitles 3.3.2.
+per codec), hls.js 1.7.5, jassub 2.5.39, matroska-subtitles 3.3.2,
+fflate 0.8.2 (inflate fallback, lazy-loaded only when the browser lacks
+`DecompressionStream('deflate-raw')`).
 Total `vendor/` ≈ 9 MB; only the pieces a file needs are loaded.
 
 ## Deploy
@@ -82,14 +95,19 @@ work; page links that block CORS need the Worker.
   Worker private (token), personal use only, never an open proxy.
 - **Storage**: full-download uses phone storage (OPFS quota shown in UI);
   Clear cache frees it. Save file exports the completed download.
+- **Deflate-ZIP links** (`.mkv.zip` from GDrive ddl workers) inflate
+  sequentially on one connection: speed is whatever that single connection
+  gives (no parallel boost), seeking ahead of the inflated portion buffers
+  until inflation catches up, and an interrupted inflate restarts from 0.
+  Stored-ZIP links keep full parallel/seek behaviour.
 - Extractors for GoFile API / MediaFire live button / Drive confirm flow are
   implemented but not live-tested (no sample links yet) — labelled in logs.
 
 ## Tests
 
 ```bash
-node --test tests/*.test.mjs     # 77 unit/fixture tests
-CHROME_BIN=<chrome> node tests/run-scenarios.mjs  # 8 headless scenarios, zero console errors asserted
+node --test tests/*.test.mjs     # 96 unit/fixture tests
+CHROME_BIN=<chrome> node tests/run-scenarios.mjs  # 10 headless scenarios, zero console errors asserted
 node tests/server.mjs 8931       # local Range/CORS server + landing fixtures
 CHROME_BIN=<chrome> node tests/e2e.mjs http://127.0.0.1:8931/ <eval.js> <shot.png>
 ```
@@ -104,3 +122,29 @@ endpoint returns `Access-Control-Allow-Origin: *`, `Accept-Ranges: bytes`,
 206 on `Range: bytes=0-0`, `video/matroska`; Worker `/resolve` validated it
 as a candidate with range support. Phone (POVA) playback is the real verdict
 and is not claimed here.
+
+## Changelog
+
+### v1.0.1 (2026-12-28) — phone-log fixes
+- Pixeldrain `/api/file/{id}` and `/file/{id}` links recognised as known
+  direct candidates (previously only `/u/{id}`), validated via `/info` +
+  1-byte range probe with name/size surfaced.
+- Direct-sniff probes with `Range: bytes=0-0` (HEAD variant on 405/501),
+  never a bare full GET of a media URL; probe status/headers logged.
+- 401/403/429 JSON/text error bodies are captured into the log (tokens
+  redacted) and diagnosed specifically — Pixeldrain `hotlink_detected`,
+  `file_rate_limited_captcha_required`, `ip_download_limited_captcha_required`
+  each get their own reason + next action. The HTML extractor ladder no
+  longer runs over JSON error bodies, and wall detection no longer misfires
+  "premium-required" on Pixeldrain error prose.
+- Direct candidate failing 401/403/429 auto-retries through the configured
+  proxy (different IP); with no proxy, the diagnosis explicitly says to add
+  the proxy URL + token in Settings and retry.
+- ZIP-stream mode for GDrive ddl `.mkv.zip` links (stored = parallel+seek,
+  deflate = sequential inflate; see architecture/limitations). Page fetches
+  capped at 4 MiB; binary/archive bodies never parsed as pages (previously a
+  2.74 GB zip body was read as HTML).
+- Visible `v1.0.1` marker in the header + boot log line. Service worker:
+  versioned cache, `cache:'reload'` precache, network-first shell,
+  `updateViaCache:'none'` + update check + one reload on controller change —
+  a stale `app.js` can no longer be served indefinitely.

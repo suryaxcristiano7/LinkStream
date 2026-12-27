@@ -14,6 +14,9 @@
 //   → direct <video> (SW virtual stream or raw URL) → VLC/MX handoff.
 
 import { ChunkEngine, redactUrl, hostOf, serializeBitmap } from './chunk-engine.js';
+import { ZipInflateEngine } from './zip-stream.js';
+
+const APP_VERSION = 'v1.0.1';
 
 const $ = (id) => document.getElementById(id);
 const els = {
@@ -852,13 +855,31 @@ async function openLink(input, { isRetryAfterWait = false } = {}) {
       return;
     }
 
-    // File: probe (direct-turbo, then proxy-turbo inside probe), then engine.
+    // File (or ZIP-wrapped file): probe, then engine.
     setStageStatus('Probing file…');
-    const probe = await ChunkEngine.probe(resolved.url, {
-      proxyBase: settings.proxyBase || undefined,
-      token: settings.token || undefined,
-      log: moduleLog('probe'),
-    });
+    let probe;
+    if (resolved.type === 'zip' && resolved.zip) {
+      // Resolver already parsed the ZIP entry headers. Stored = parallel
+      // chunks at an offset; deflate = sequential single-connection inflate.
+      const z = resolved.zip;
+      if (!z.innerSize) throw new Error('ZIP entry inner size unknown (no central directory) — cannot stream safely; download/extract it manually or hand off to VLC/MX');
+      probe = {
+        size: z.innerSize,
+        contentType: /\.mkv$/i.test(z.innerFilename) ? 'video/x-matroska' : 'video/mp4',
+        filename: z.innerFilename,
+        acceptRanges: z.method === 0,
+        via: z.method === 0 ? 'zip-stored' : 'zip-deflate',
+        fetchUrl: resolved.url,
+        url: resolved.url,
+      };
+      addLog({ stage: 'probe', technique: 'zip-stream', host: hostOf(resolved.url), status: 'ok', detail: `ZIP ${z.method === 0 ? 'stored: parallel chunks with offset shift, full seek' : 'deflate: sequential inflate on one connection (no parallel boost possible), seek inside inflated portion only'} · inner "${z.innerFilename}" ${(z.innerSize / 1048576).toFixed(1)} MiB · data offset ${z.dataOffset}` });
+    } else {
+      probe = await ChunkEngine.probe(resolved.url, {
+        proxyBase: settings.proxyBase || undefined,
+        token: settings.token || undefined,
+        log: moduleLog('probe'),
+      });
+    }
     state.probe = probe;
     state.filename = resolved.filename || probe.filename;
     els.nowPlaying.textContent = state.filename;
@@ -866,18 +887,32 @@ async function openLink(input, { isRetryAfterWait = false } = {}) {
     state.directUrl = probe.fetchUrl; // proxy URL when via proxy (CORS-safe for <video>/VLC)
     renderTrackChips(null, `${fmtBytes(probe.size)} · via ${probe.via}${probe.acceptRanges ? '' : ' · single-stream'}`);
 
-    const engine = new ChunkEngine({
-      fetchUrl: probe.fetchUrl,
-      url: resolved.url,
-      size: probe.size,
-      filename: state.filename,
-      chunkSize: settings.chunkSize,
-      concurrency: settings.concurrency,
-      acceptRanges: probe.acceptRanges,
-      contentType: probe.contentType,
-      log: moduleLog('chunk'),
-      onProgress: onEngineProgress,
-    });
+    const engine = resolved.type === 'zip' && resolved.zip?.method === 8
+      ? new ZipInflateEngine({
+          fetchUrl: probe.fetchUrl,
+          url: resolved.url,
+          filename: state.filename,
+          size: probe.size,
+          dataOffset: resolved.zip.dataOffset,
+          compressedSize: resolved.zip.compressedSize,
+          chunkSize: settings.chunkSize,
+          contentType: probe.contentType,
+          log: moduleLog('chunk'),
+          onProgress: onEngineProgress,
+        })
+      : new ChunkEngine({
+          fetchUrl: probe.fetchUrl,
+          url: resolved.url,
+          size: probe.size,
+          filename: state.filename,
+          chunkSize: settings.chunkSize,
+          concurrency: settings.concurrency,
+          acceptRanges: probe.acceptRanges,
+          baseOffset: resolved.type === 'zip' ? resolved.zip.dataOffset : 0,
+          contentType: probe.contentType,
+          log: moduleLog('chunk'),
+          onProgress: onEngineProgress,
+        });
     state.engine = engine;
     state.streamId = engine.hash;
     setStageStatus('Downloading first chunks…');
@@ -932,7 +967,7 @@ async function openLink(input, { isRetryAfterWait = false } = {}) {
   } catch (err) {
     setStageStatus('');
     renderAttempts(err?.attempts);
-    addLog({ stage: 'resolve', technique: 'open-link', host: hostOf(input), status: 'error', kind: err.kind, httpStatus: err.status, detail: err.message });
+    addLog({ stage: 'resolve', technique: 'open-link', host: hostOf(input), status: 'error', kind: err.kind, httpStatus: err.status, bodySnippet: err.bodySnippet || '', detail: err.message });
     await showDiagnosis({ title: 'Could not open this link', fallbackReason: err.message });
   } finally {
     els.streamBtn.disabled = false;
@@ -1098,7 +1133,23 @@ async function registerServiceWorker() {
     return;
   }
   try {
-    const reg = await navigator.serviceWorker.register('sw.js');
+    const hadController = Boolean(navigator.serviceWorker.controller);
+    // updateViaCache:'none' — always fetch sw.js fresh (GitHub Pages serves
+    // max-age=600; a cached sw.js would hide new versions for 10 min), and
+    // check for an update on every load. The shell cache is cache-first, so
+    // without this a stale app.js could be served indefinitely.
+    const reg = await navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' });
+    reg.update().catch(() => { /* offline: keep current shell */ });
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      // A new SW took over (skipWaiting + claim). Reload once so the page
+      // runs the new shell instead of the stale modules already in memory.
+      // Guarded: only when replacing an existing controller (not first
+      // install — the COI reload below covers that) and once per session.
+      if (!hadController || sessionStorage.getItem('linkstream-sw-reloaded')) return;
+      sessionStorage.setItem('linkstream-sw-reloaded', '1');
+      addLog({ stage: 'app', technique: 'service-worker', status: 'info', detail: 'new version installed — reloading once to run the updated shell' });
+      location.reload();
+    });
     addLog({ stage: 'app', technique: 'service-worker', status: 'ok', detail: `registered (scope ${new URL(reg.scope).pathname}); crossOriginIsolated=${window.crossOriginIsolated}` });
     if (!window.crossOriginIsolated && !sessionStorage.getItem('linkstream-coi-reloaded')) {
       // First visit: the SW now injects COOP/COEP, but this document was
@@ -1119,6 +1170,6 @@ async function registerServiceWorker() {
 
 syncSettingsUi();
 refreshPlayUi();
-addLog({ stage: 'app', technique: 'boot', status: 'info', detail: `LinkStream ready · crossOriginIsolated=${window.crossOriginIsolated} · proxy ${settings.proxyBase ? hostOf(settings.proxyBase) : 'not set'} · concurrency ${settings.concurrency}` });
+addLog({ stage: 'app', technique: 'boot', status: 'info', detail: `LinkStream ${APP_VERSION} ready · crossOriginIsolated=${window.crossOriginIsolated} · proxy ${settings.proxyBase ? hostOf(settings.proxyBase) : 'not set'} · concurrency ${settings.concurrency}` });
 registerServiceWorker();
 runCapabilities();

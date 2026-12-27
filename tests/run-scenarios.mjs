@@ -8,6 +8,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+// ZIP fixtures are gitignored media; regenerate when missing.
+if (!fs.existsSync(path.join(root, 'tests/media/test-deflate-dd.mkv.zip'))) {
+  const { execFileSync } = await import('node:child_process');
+  execFileSync('python3', ['tests/gen-zip-fixtures.py'], { cwd: root, stdio: 'inherit' });
+}
 const server = spawn('node', ['tests/server.mjs', '8931'], { cwd: root, stdio: 'ignore' });
 await new Promise(r => setTimeout(r, 1200));
 
@@ -20,6 +25,8 @@ const scenarios = [
   { name: 'hevc', eval: 'ls-eval-hevc.js', expect: s => s.percent === '100.0%' && /HEVC Main10/.test(s.diagnosis) },
   { name: 'subs', eval: 'ls-eval-subs.js', expect: (s, r) => /JASSUB \(libass WASM\) rendering/.test(r.logTail) },
   { name: 'interact', eval: 'ls-eval-interact.js', expect: (s, r) => r.t3 > 6 && r.percent === '100.0%' },
+  { name: 'zip-stored', eval: 'ls-eval-zip-stored.js', expect: (s, r) => s.percent === '100.0%' && s.videoTime > 1 && /zip-stored|stored: parallel/.test(r.logTail) },
+  { name: 'zip-deflate', eval: 'ls-eval-zip-deflate.js', expect: (s, r) => s.percent === '100.0%' && s.videoTime > 1 && /zip-inflate|deflate/.test(r.logTail) },
 ];
 
 let failures = 0;

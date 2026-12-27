@@ -259,3 +259,55 @@ test('/hls endpoint rewrites manifest with the supplied token', async () => {
     assert.match(text, /https:\/\/w\.example\/proxy\?url=https%3A%2F%2Fcdn\.example\.com%2Fseg\.ts&token=test-token-123/);
   } finally { restore(); }
 });
+
+test('resolve zip: deflate+descriptor archive returns type zip, never page-parsed', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const { execFileSync } = await import('node:child_process');
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const file = path.join(root, 'tests', 'media', 'test-deflate-dd.mkv.zip');
+  if (!fs.existsSync(file)) execFileSync('python3', ['tests/gen-zip-fixtures.py'], { cwd: root });
+  const data = fs.readFileSync(file);
+  const { calls, restore } = mockFetch(async (url, init = {}) => {
+    const m = /bytes=(\d+)-(\d*)/.exec(init.headers?.Range || '');
+    assert.ok(m, `worker zip fetch must be a range request, got ${JSON.stringify(init.headers)}`);
+    const start = Number(m[1]);
+    const end = m[2] === '' ? data.length - 1 : Math.min(Number(m[2]), data.length - 1);
+    return new Response(data.subarray(start, end + 1), {
+      status: 206,
+      headers: {
+        'content-type': 'application/x-zip',
+        'content-range': `bytes ${start}-${end}/${data.length}`,
+        'accept-ranges': 'bytes',
+      },
+    });
+  });
+  try {
+    const res = await worker.fetch(
+      new Request('https://w.example/resolve?url=' + encodeURIComponent('https://ddl.example/tok/movie.mkv.zip'), { headers: { 'X-LinkStream-Token': ENV.LINKSTREAM_TOKEN } }), ENV);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.type, 'zip');
+    assert.equal(body.zip.method, 8);
+    assert.equal(body.zip.innerFilename, 'test-h264-eac3-ass.mkv');
+    assert.ok(body.zip.innerSize > 0);
+    assert.ok(calls.length >= 2, 'head + tail range fetches');
+  } finally { restore(); }
+});
+
+test('resolve pixeldrain /api/file/ 403 JSON: httpError short-circuit, no ladder', async () => {
+  const { restore } = mockFetch(async () => new Response(
+    JSON.stringify({ success: false, value: 'hotlink_detected', message: 'Upgrade to premium' }),
+    { status: 403, headers: { 'content-type': 'application/json' } }));
+  try {
+    const res = await worker.fetch(
+      new Request('https://w.example/resolve?url=' + encodeURIComponent('https://pixeldrain.dev/api/file/drEDMf8v'), { headers: { 'X-LinkStream-Token': ENV.LINKSTREAM_TOKEN } }), ENV);
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.httpError.code, 'hotlink_detected');
+    assert.match(body.httpError.reason, /hotlink protection/);
+    assert.ok(!body.attempts.some((a) => a.technique === 'generic-media-regex'));
+    assert.ok(!body.walls.some((w) => w.type === 'premium-required'));
+  } finally { restore(); }
+});
