@@ -463,6 +463,15 @@ export class ChunkEngine {
     this.started = false;
     this.paused = false;
     this.destroyed = false;
+    // Growing-file frontier (sequential engines: zip-deflate inflate,
+    // single-stream): contiguous bytes available from byte 0, including a
+    // partial chunk not yet flushed to the bitmap. read() may serve bytes
+    // up to the frontier instead of waiting for a whole 2 MiB chunk —
+    // demux headers/tracks live in the first kilobytes.
+    this._sequential = !acceptRanges;
+    this._frontier = 0;
+    this._partialStart = 0;
+    this._partialParts = [];
     this.error = null; // terminal error (e.g. 403 token-expired) until setFetchUrl/resume
     this.storageKind = 'detecting';
     this._store = null;
@@ -542,6 +551,30 @@ export class ChunkEngine {
   get downloadedBytes() { return downloadedBytesFor(this.bitmap, this.chunkSize, this.size); }
   get complete() { return this.downloadedBytes >= this.size; }
 
+  /** Contiguous bytes readable from byte 0 right now (frontier). */
+  get availableBytes() {
+    if (this.complete) return this.size;
+    if (this._sequential) return Math.min(this.size, this._frontier);
+    let n = 0;
+    while (n < this.totalChunks && this.bitmap[n]) n++;
+    return Math.min(this.size, n * this.chunkSize);
+  }
+
+  /** True while a sequential engine is still producing the file prefix. */
+  get growing() { return this._sequential && !this.complete; }
+
+  get availablePercent() { return this.size ? (this.availableBytes / this.size) * 100 : 0; }
+
+  /** Sequential engines report each produced slice here. */
+  _setFrontier(bytes, partialStart, partialParts) {
+    this._frontier = Math.max(this._frontier, Math.min(this.size, bytes));
+    if (partialParts) {
+      this._partialStart = partialStart;
+      this._partialParts = partialParts;
+    }
+    this._checkWaiters();
+  }
+
   get progress() {
     const downloaded = this.downloadedBytes;
     return {
@@ -552,6 +585,9 @@ export class ChunkEngine {
       activeChunks: this.inFlight.size,
       concurrency: this.concurrency,
       complete: this.complete,
+      availableBytes: this.availableBytes,
+      availablePercent: this.availablePercent,
+      growing: this.growing,
       paused: this.paused,
       storageKind: this.storageKind,
       error: this.error ? { message: this.error.message, status: this.error.status, kind: this.error.kind } : null,
@@ -643,13 +679,16 @@ export class ChunkEngine {
     if (end <= start) return new Uint8Array(0);
     await this._initStore();
     const needed = chunksForRange(start, end, this.chunkSize, this.totalChunks);
-    if (needed.some((i) => !this.bitmap[i])) {
+    // Growing sequential file: bytes up to the frontier are readable even
+    // when their chunk has not been flushed to the bitmap yet.
+    const frontierCovers = () => this._sequential && end <= this.availableBytes;
+    if (!frontierCovers() && needed.some((i) => !this.bitmap[i])) {
       if (this.error) throw this.error;
       for (const i of needed) if (!this.bitmap[i]) this.urgent.add(i);
       if (!this.started) await this.start();
       else if (!this.paused && this.acceptRanges) this._pump();
       await new Promise((resolve, reject) => {
-        this.waiters.push({ needed, resolve, reject });
+        this.waiters.push({ needed, frontierEnd: this._sequential ? end : 0, resolve, reject });
         this._checkWaiters();
       });
     }
@@ -661,15 +700,26 @@ export class ChunkEngine {
     if (this._store.kind === 'opfs') {
       const bytes = await this._store.readRange(start, end);
       out.set(bytes.subarray(0, out.length));
-      return out;
+    } else {
+      for (const idx of needed) {
+        if (!this.bitmap[idx]) continue; // partial chunk: overlaid below
+        const chunk = await this._store.readChunk(idx);
+        if (!chunk) throw new Error(`chunk ${idx} marked present but missing from ${this._store.kind} storage`);
+        const chunkStart = idx * this.chunkSize;
+        const from = Math.max(start, chunkStart);
+        const to = Math.min(end, chunkStart + chunk.length);
+        out.set(chunk.subarray(from - chunkStart, to - chunkStart), from - start);
+      }
     }
-    for (const idx of needed) {
-      const chunk = await this._store.readChunk(idx);
-      if (!chunk) throw new Error(`chunk ${idx} marked present but missing from ${this._store.kind} storage`);
-      const chunkStart = idx * this.chunkSize;
-      const from = Math.max(start, chunkStart);
-      const to = Math.min(end, chunkStart + chunk.length);
-      out.set(chunk.subarray(from - chunkStart, to - chunkStart), from - start);
+    // Overlay the not-yet-flushed partial chunk (growing sequential file).
+    if (this._partialParts.length) {
+      let pos = this._partialStart;
+      for (const part of this._partialParts) {
+        const from = Math.max(start, pos);
+        const to = Math.min(end, pos + part.length);
+        if (to > from) out.set(part.subarray(from - pos, to - pos), from - start);
+        pos += part.length;
+      }
     }
     return out;
   }
@@ -679,6 +729,7 @@ export class ChunkEngine {
     const remaining = [];
     for (const w of this.waiters) {
       if (this.destroyed) w.reject(new Error('engine destroyed'));
+      else if (w.frontierEnd && this.availableBytes >= w.frontierEnd) w.resolve();
       else if (this.error && w.needed.some((i) => !this.bitmap[i])) w.reject(this.error);
       else if (w.needed.every((i) => this.bitmap[i])) w.resolve();
       else remaining.push(w);
@@ -874,6 +925,7 @@ export class ChunkEngine {
             if (this.paused || this.destroyed) { try { await reader.cancel(); } catch { /* ignore */ } return; }
             const t0 = Date.now();
             pending.push(value); pendingLen += value.length; pos += value.length;
+            this._setFrontier(pos, chunkIdx * this.chunkSize, pending.slice());
             while (pendingLen >= this.chunkSize || (pos >= this.size && pendingLen > 0)) {
               const want = Math.min(this.chunkSize, this.size - chunkIdx * this.chunkSize);
               if (pendingLen < want && pos < this.size) break;

@@ -153,3 +153,21 @@ test('probe fetch uses referrerPolicy no-referrer', async () => {
     assert.equal(seenOpts.referrerPolicy, 'no-referrer');
   } finally { globalThis.fetch = original; }
 });
+
+test('growing frontier: read serves partial chunk before bitmap flush', async () => {
+  const { ChunkEngine } = await import('../js/chunk-engine.js');
+  const engine = new ChunkEngine({
+    fetchUrl: 'https://cdn.example.com/movie.mkv.zip', size: 4 * MiB,
+    filename: 'movie.mkv', chunkSize: 2 * MiB, acceptRanges: false,
+  });
+  assert.equal(engine.growing, true);
+  assert.equal(engine.availableBytes, 0);
+  const header = new Uint8Array(1000).fill(7);
+  const pending = engine.read(0, 1000); // waits for frontier
+  engine._setFrontier(1000, 0, [header]);
+  assert.deepEqual(await pending, header);
+  assert.equal(engine.availableBytes, 1000);
+  assert.equal(engine.bitmap[0], 0); // not flushed, yet readable
+  assert.equal(engine.progress.growing, true);
+  engine.destroy();
+});

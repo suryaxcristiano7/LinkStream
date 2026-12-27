@@ -16,7 +16,7 @@
 import { ChunkEngine, redactUrl, hostOf, serializeBitmap } from './chunk-engine.js';
 import { ZipInflateEngine } from './zip-stream.js';
 
-const APP_VERSION = 'v1.0.2';
+const APP_VERSION = 'v1.0.3';
 
 const $ = (id) => document.getElementById(id);
 const els = {
@@ -343,8 +343,15 @@ function drawChunkGrid(cells) {
 }
 
 function onEngineProgress(p) {
-  els.chunkPercent.textContent = `${p.percent.toFixed(1)}%`;
-  els.chunkBytes.textContent = `${fmtBytes(p.downloadedBytes)} / ${fmtBytes(p.totalBytes)}`;
+  // Growing sequential file: show inflated frontier %, not bitmap-chunk %
+  // (a 2 MiB chunk bitmap reads 0% while the header is already playing).
+  const shownPercent = p.growing ? p.availablePercent : p.percent;
+  const shownBytes = p.growing ? p.availableBytes : p.downloadedBytes;
+  els.chunkPercent.textContent = `${shownPercent.toFixed(1)}%`;
+  els.chunkBytes.textContent = `${fmtBytes(shownBytes)} / ${fmtBytes(p.totalBytes)}${p.growing ? ' inflated' : ''}`;
+  if (state.startingPlayer && p.growing) {
+    setStageStatus(`Inflating ${p.availablePercent.toFixed(1)}% — starting playback…`);
+  }
   els.chunkSpeed.textContent = p.complete ? 'complete' : `${(p.speedBps / 1048576).toFixed(2)} MB/s · ${p.activeChunks} active`;
   const remaining = p.totalBytes - p.downloadedBytes;
   els.chunkEta.textContent = !p.complete && p.speedBps > 0
@@ -1000,7 +1007,7 @@ async function openLink(input, { isRetryAfterWait = false } = {}) {
         engine.read(0, Math.min(probe.size, 256 * 1024)),
         new Promise((_, reject) => setTimeout(() => reject(new Error('header chunk not ready in 20s')), 20000)),
       ]);
-      addLog({ stage: 'chunk', technique: 'range-chunk', status: 'ok', detail: 'header bytes ready — handing to player' });
+      addLog({ stage: 'chunk', technique: 'range-chunk', status: 'ok', detail: `header bytes ready — handing to player${engine.growing ? ` (inflated ${engine.availablePercent.toFixed(1)}%)` : ''}` });
     } catch (err) {
       addLog({ stage: 'chunk', technique: 'range-chunk', status: 'warn', detail: `${err.message} — handing to player anyway (it can wait on reads)` });
     }
@@ -1010,18 +1017,23 @@ async function openLink(input, { isRetryAfterWait = false } = {}) {
       await fallbackToVideoElement('player module unavailable');
       return;
     }
-    setStageStatus('Starting player…');
+    setStageStatus(engine.growing
+      ? `Inflating ${engine.availablePercent.toFixed(1)}% — starting playback…`
+      : 'Starting player…');
+    state.startingPlayer = true;
     try {
       await player.load({
         engine, url: probe.fetchUrl, filename: state.filename, kind: 'file',
         proxyBase: settings.proxyBase || undefined, token: settings.token || undefined,
       });
       state.mode = 'wasm';
+      state.startingPlayer = false;
       setStageStatus('');
       addLog({ stage: 'decode', technique: 'player-ladder', status: 'ok', detail: `player loaded (mode: ${player.mode || 'unknown'}) — download continues in background` });
       renderTrackChips(player.tracks, player.mode ? `mode: ${player.mode}` : '');
       play();
     } catch (err) {
+      state.startingPlayer = false;
       addLog({ stage: 'decode', technique: 'player-ladder', status: 'error', detail: `player.load failed: ${err.message} — next rung: direct <video>` });
       try {
         await fallbackToVideoElement(`WASM/MSE player failed: ${err.message}`);

@@ -75,6 +75,126 @@ function assTime(sec) {
   return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(c).padStart(2, '0')}`;
 }
 
+// ---------------------------------------------------------------------------
+// Growing-file demux (v1.0.3). Sequential engines (zip-deflate inflate,
+// single-stream) produce the file prefix first; MKV Cues/Tags/Chapters sit
+// at the END of the file and Mediabunny's getVideoTracks() follows the
+// SeekHead to read them — on Surya's 2.7 GB file that read blocked until
+// ~100% inflated (33 s stall, play() never started; proven by read-offset
+// instrumentation: getVideoTracks reads Cues at 100.0% offset).
+// Fix: exact reads (prefetchProfile 'none') + zero-filled bytes for
+// not-yet-inflated METADATA ranges (SeekHead targets). Mediabunny tolerates
+// zeroed Cues (abandons the index, scans clusters sequentially — seek
+// inside the inflated portion still works). Media reads near the frontier
+// still wait for inflation; nothing is faked.
+// ---------------------------------------------------------------------------
+
+const MKV_METADATA_IDS = {
+  '1c53bb6b': 'Cues', '1254c367': 'Tags', '1043a770': 'Chapters',
+  '1941a469': 'Attachments', '114d9b74': 'SeekHead',
+};
+const MKV_SEEK_NAMES = {
+  ...MKV_METADATA_IDS,
+  '1549a966': 'Info', '1654ae6b': 'Tracks', '1f43b675': 'Cluster',
+};
+
+function ebmlVintLen(b) {
+  for (let i = 0; i < 8; i++) if (b & (0x80 >> i)) return i + 1;
+  return 8;
+}
+function ebmlElement(buf, pos) {
+  if (pos >= buf.length) return null;
+  const idLen = ebmlVintLen(buf[pos]);
+  if (pos + idLen > buf.length) return null;
+  let id = '';
+  for (let i = 0; i < idLen; i++) id += buf[pos + i].toString(16).padStart(2, '0');
+  const sPos = pos + idLen;
+  if (sPos >= buf.length) return null;
+  const sLen = ebmlVintLen(buf[sPos]);
+  if (sPos + sLen > buf.length) return null;
+  let val = 0;
+  for (let i = 0; i < sLen; i++) val = val * 256 + buf[sPos + i];
+  val &= (1 << (7 * sLen)) - 1;
+  const unknown = val === (1 << (7 * sLen)) - 1;
+  return { id, size: unknown ? null : val, content: sPos + sLen };
+}
+
+/**
+ * Parse the first SeekHead in an MKV prefix. Returns
+ * [{id, name, start}] with absolute file offsets, or [] if not MKV /
+ * no SeekHead in the supplied prefix. Pure — unit-tested.
+ */
+export function parseMatroskaSeekHead(buf) {
+  try {
+    if (!buf || buf.length < 16) return [];
+    let el = ebmlElement(buf, 0);
+    if (!el || el.id !== '1a45dfa3' || el.size == null) return []; // EBML header
+    let pos = el.content + el.size;
+    el = ebmlElement(buf, pos);
+    if (!el || el.id !== '18538067') return []; // Segment
+    const segStart = el.content;
+    pos = segStart;
+    for (let guard = 0; guard < 64 && pos < buf.length; guard++) {
+      el = ebmlElement(buf, pos);
+      if (!el) return [];
+      if (el.id === '114d9b74' && el.size != null) { // SeekHead
+        const out = [];
+        let p = el.content;
+        const end = Math.min(buf.length, el.content + el.size);
+        while (p < end) {
+          const seek = ebmlElement(buf, p);
+          if (!seek || seek.size == null) break;
+          let q = seek.content;
+          const seekEnd = seek.content + seek.size;
+          let seekId = null; let seekPos = null;
+          while (q < seekEnd && q < buf.length) {
+            const child = ebmlElement(buf, q);
+            if (!child || child.size == null) break;
+            if (child.id === '53ab') {
+              seekId = '';
+              for (let i = 0; i < child.size; i++) seekId += buf[child.content + i].toString(16).padStart(2, '0');
+            } else if (child.id === '53ac') {
+              seekPos = 0;
+              for (let i = 0; i < child.size; i++) seekPos = seekPos * 256 + buf[child.content + i];
+            }
+            q = child.content + child.size;
+          }
+          if (seekId && seekPos != null) {
+            out.push({ id: seekId, name: MKV_SEEK_NAMES[seekId] ?? seekId, start: segStart + seekPos });
+          }
+          p = seekEnd;
+        }
+        return out;
+      }
+      if (el.size == null) return [];
+      pos = el.content + el.size;
+    }
+    return [];
+  } catch { return []; }
+}
+
+/**
+ * Decide how a demux read on a growing file is served:
+ *  'real'  — bytes are inflated (or engine complete): serve normally.
+ *  'zeros' — not-yet-inflated metadata (Cues/Tags/… SeekHead target, or a
+ *            far tail read during initial demux): zero-fill so the demuxer
+ *            abandons the index instead of blocking until 100%.
+ *  'wait'  — media near/ahead of the frontier: wait for inflation
+ *            (honest buffering; seek-ahead included).
+ * Pure — unit-tested.
+ */
+export function growingReadDecision({ start, end, available, size, complete, metadataStarts = [], demuxPhase = false }) {
+  if (complete || end <= available) return 'real';
+  if (start < available) return 'wait'; // straddles frontier: sequential media
+  for (const m of metadataStarts) {
+    if (start >= m && start < m + 1024 * 1024) return 'zeros';
+  }
+  // During initial demux, a read far beyond the frontier can only be an
+  // index/metadata seek (clusters are read sequentially from the front).
+  if (demuxPhase && start > available + 16 * 1024 * 1024) return 'zeros';
+  return 'wait';
+}
+
 export class WasmPlayer {
   constructor({ canvas, video, subtitleCanvas, log = () => {}, onState = () => {} } = {}) {
     this.canvas = canvas ?? null;
@@ -101,6 +221,12 @@ export class WasmPlayer {
     this._audioId = null;           // selected audio track id (tracks.audio[].id)
     this._subtitleId = null;
     this._formatName = '';
+    this._growing = false;        // sequential engine still producing prefix
+    this._metadataStarts = [];    // SeekHead metadata offsets (Cues/Tags/…)
+    this._demuxPhase = false;     // initial demux: far reads = metadata
+    this._zerosLogged = new Set();
+    this._loadT0 = 0;
+    this._durationEstimated = false;
     this._hls = null;
     this._mse = null;               // {mediaSource, sb, conversion, offset, url, queue}
     this._wc = null;                // webcodecs session state
@@ -136,6 +262,20 @@ export class WasmPlayer {
       type: 'diagnostic', stage, technique, codec: codec ?? null, error,
       message: error, mediaErrorCode: this.video?.error?.code ?? null, detail,
     });
+  }
+
+  _inflatedPct() {
+    const e = this._loadArgs?.engine;
+    if (!e) return null;
+    if (Number.isFinite(e.availablePercent)) return e.availablePercent;
+    return null;
+  }
+
+  _milestone(what) {
+    const ms = this._loadT0 ? Date.now() - this._loadT0 : 0;
+    const pct = this._inflatedPct();
+    this.log(`[player] milestone ${what} at +${ms}ms${pct != null ? ` inflated=${pct.toFixed(1)}%` : ''}`);
+    this.onState({ type: 'milestone', what, ms, inflatedPercent: pct });
   }
 
   _setMode(mode, reason) {
@@ -192,6 +332,8 @@ export class WasmPlayer {
     this._subtitleId = null;
     this._paused = true;
     const gen = this._gen;
+    this._loadT0 = Date.now();
+    this._zerosLogged.clear();
     this.log(`[player] load kind=${kind} file=${filename || url} engine=${engine ? 'chunk-engine' : 'none (range fetch)'}`);
     try {
       if (kind === 'hls') await this._loadHls(url, gen);
@@ -357,17 +499,61 @@ export class WasmPlayer {
     return new Uint8Array(await res.arrayBuffer());
   }
 
+  async _sourceRead(start, end, size) {
+    const engine = this._loadArgs?.engine;
+    if (this._growing && engine) {
+      const decision = growingReadDecision({
+        start, end, size,
+        available: engine.availableBytes ?? 0,
+        complete: !!engine.complete,
+        metadataStarts: this._metadataStarts,
+        demuxPhase: this._demuxPhase,
+      });
+      if (decision === 'zeros') {
+        const key = Math.floor(start / (1024 * 1024));
+        if (!this._zerosLogged.has(key)) {
+          this._zerosLogged.add(key);
+          this.log(`[player] growing: demux read ${start}-${end} (${((start / size) * 100).toFixed(1)}%) is tail metadata not yet inflated (${(this._inflatedPct() ?? 0).toFixed(1)}%) — zero-filled, demux proceeds from header`);
+        }
+        return new Uint8Array(end - start);
+      }
+    }
+    return this._readRange(start, end);
+  }
+
   async _buildInput() {
     const mb = this._mb;
     const { engine, url } = this._loadArgs;
     let source;
     if (engine?.read) {
       const size = await this._engineSize();
-      this.log(`[player] CustomSource over chunk engine, size=${size}`);
+      // Growing sequential file (zip-deflate inflate / single-stream):
+      // exact reads + zero-filled tail metadata, or demux blocks on Cues
+      // at end-of-file until ~100% (v1.0.2 phone stall). Rebuilt Inputs
+      // (seek/audio-switch) re-evaluate: once complete, normal path.
+      this._growing = !!engine.growing;
+      if (this._growing) {
+        this._metadataStarts = [];
+        try {
+          const head = await engine.read(0, Math.min(size, 256 * 1024));
+          const entries = parseMatroskaSeekHead(head);
+          this._metadataStarts = entries
+            .filter((e) => MKV_METADATA_IDS[e.id] && e.start > head.length)
+            .map((e) => e.start);
+          if (entries.length) {
+            this.log(`[player] growing file: SeekHead ${entries.map((e) => `${e.name}@${((e.start / size) * 100).toFixed(1)}%`).join(' ')} — tail metadata zero-filled until inflated, demux starts from header`);
+          } else {
+            this.log('[player] growing file: no SeekHead in header prefix — far demux reads zero-filled, media reads wait for frontier');
+          }
+        } catch (err) {
+          this.log(`[player] growing file: header prefix read failed (${errStr(err)}) — far demux reads zero-filled`);
+        }
+      }
+      this.log(`[player] CustomSource over chunk engine, size=${size}${this._growing ? ' (growing: exact reads, tail-metadata zeros)' : ''}`);
       source = new mb.CustomSource({
         getSize: async () => size,
-        read: (start, end) => this._readRange(start, end),
-        prefetchProfile: 'network',
+        read: (start, end) => this._sourceRead(start, end, size),
+        prefetchProfile: this._growing ? 'none' : 'network',
         handleUnhandledError: (e) => this._diag('demux', 'custom-source', null, e, 'unhandled source read error'),
       });
     } else if (url) {
@@ -455,11 +641,13 @@ export class WasmPlayer {
     await this._importMediabunny();
     await this._buildInput();
     let canRead = false;
+    this._demuxPhase = true;
     try {
       canRead = await this._input.canRead();
       const format = canRead ? await this._input.getFormat().catch(() => null) : null;
       this._formatName = format?.name ?? '';
       this.log(`[player] demux canRead=${canRead} format=${this._formatName || 'unknown'}`);
+      if (canRead) this._milestone('header-parsed');
     } catch (err) {
       const msg = errStr(err);
       const hint = /moov|index|truncat|unexpected end|eof/i.test(msg)
@@ -468,6 +656,7 @@ export class WasmPlayer {
       this._diag('demux', 'mediabunny', null, err, hint);
     }
     if (!canRead) {
+      this._demuxPhase = false;
       this._diag('demux', 'mediabunny', null,
         new Error('unsupported container (Mediabunny canRead=false)'),
         `file=${this._loadArgs.filename}; falling back to direct <video>`);
@@ -476,6 +665,7 @@ export class WasmPlayer {
     }
 
     await this._probeTracks();
+    this._milestone('tracks-known');
     // Lazy WASM decoders only for codecs actually present.
     await this._registerWasmAudio(this.tracks.audio.map((t) => t.codec));
     // Re-probe: canDecode() flips once a WASM decoder is registered.
@@ -483,13 +673,20 @@ export class WasmPlayer {
     if (gen !== this._gen) return;
 
     try {
-      this.duration = await this._input.getDurationFromMetadata()
-        ?? await this._input.computeDuration();
+      this.duration = await this._input.getDurationFromMetadata();
+      if (this.duration == null && !this._growing) {
+        this.duration = await this._input.computeDuration();
+      }
+      // Growing file + no header duration: computeDuration() scans tail
+      // clusters/cues and would block start — estimate from inflated
+      // bytes vs buffered media time once playback is running (labelled).
+      if (this.duration == null) this.duration = NaN;
     } catch (err) {
       this._diag('demux', 'mediabunny-duration', null, err, 'duration unknown; seek bar may be limited');
       this.duration = NaN;
     }
-    this.log(`[player] duration=${this.duration}`);
+    this._demuxPhase = false;
+    this.log(`[player] duration=${this.duration}${Number.isFinite(this.duration) ? ' (header metadata)' : this._growing ? ' (no header duration; will estimate from bitrate, labelled)' : ''}`);
 
     const vInfo = this.tracks.video[0];
     const aInfo = this.tracks.audio.find((t) => t.id === this._audioId);
@@ -725,6 +922,33 @@ export class WasmPlayer {
       check();
     });
     this.log(`[player] MSE ready at offset=${startAt} buffered=${this._bufferedRanges()}`);
+    this._milestone('first-frame');
+    this._maybeEstimateDuration();
+  }
+
+  /** Header had no duration (growing file): estimate total from observed
+   *  bytes-per-media-second. Labelled estimated; replaced if a later
+   *  rebuild reads real metadata. */
+  _maybeEstimateDuration() {
+    if (Number.isFinite(this.duration) || !this._growing) return;
+    const engine = this._loadArgs?.engine;
+    const bufferedEnd = (this._mse?.offset ?? 0) +
+      (this.video?.buffered?.length ? this.video.buffered.end(this.video.buffered.length - 1) : 0);
+    const available = engine?.availableBytes ?? 0;
+    if (!engine?.size || available <= 0 || bufferedEnd < 5) return;
+    // Media time covered by the inflated prefix ≈ buffered end (remux
+    // reads sequentially); bitrate ≈ available / bufferedEnd.
+    const est = engine.size / (available / bufferedEnd);
+    if (!Number.isFinite(est) || est <= bufferedEnd) return;
+    this.duration = est;
+    this._durationEstimated = true;
+    this.log(`[player] duration estimated ≈${est.toFixed(0)}s from inflated bitrate (${(available / 1048576).toFixed(1)} MiB ≈ ${bufferedEnd.toFixed(0)}s media) — estimate, header had no duration`);
+    this.onState({ type: 'duration', duration: est, estimated: true });
+    try {
+      if (this._mse?.mediaSource?.readyState === 'open') {
+        this._mse.mediaSource.duration = Math.max(0, est - (this._mse.offset ?? 0));
+      }
+    } catch { /* live-ish */ }
   }
 
   _bufferedRanges() {
@@ -963,6 +1187,7 @@ export class WasmPlayer {
       await this._audioCtx.suspend().catch(() => {});
     }
     this.log(`[player] webcodecs ready at t=${startAt} audio=${audioOk ? aInfo.codec : 'none'}`);
+    this._milestone('first-frame');
   }
 
   _teardownWebcodecs() {
@@ -1052,7 +1277,9 @@ export class WasmPlayer {
       this._diag('subtitle', 'matroska-subtitles', null, new Error('file size unknown'), 'cannot scan for embedded subtitles');
       return;
     }
-    const CHUNK = 4 * 1024 * 1024;
+    // Growing file: small reads so subtitle tracks/cues surface from the
+    // inflated prefix instead of waiting for 4 MiB blocks.
+    const CHUNK = this._growing ? 512 * 1024 : 4 * 1024 * 1024;
     let ended = false;
     parser.on('end', () => { ended = true; });
     for (let pos = 0; pos < size && gen === this._loadGen && !ended; pos += CHUNK) {
@@ -1272,6 +1499,13 @@ export class WasmPlayer {
   async seek(seconds) {
     const t = clamp(Number(seconds) || 0, 0, Number.isFinite(this.duration) ? this.duration : Infinity);
     this.log(`[player] seek -> ${t.toFixed(2)} (mode=${this.mode})`);
+    if (this._growing && Number.isFinite(this.duration) && this.duration > 0) {
+      const inflatedTime = this.duration * ((this._inflatedPct() ?? 0) / 100);
+      if (t > inflatedTime) {
+        this.log(`[player] seek target ${t.toFixed(0)}s is beyond inflated portion (~${inflatedTime.toFixed(0)}s, ${(this._inflatedPct() ?? 0).toFixed(1)}%) — buffering until sequential inflation reaches it`);
+        this.onState({ type: 'buffering', buffering: true, reason: 'seek-beyond-inflated' });
+      }
+    }
     const wasPaused = this.paused;
     if (this.mode === 'webcodecs') {
       const gen = ++this._gen;

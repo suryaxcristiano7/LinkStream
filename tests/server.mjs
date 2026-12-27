@@ -19,7 +19,7 @@ const mediaDir = path.join(root, 'tests', 'media');
 const port = Number(process.argv[2] || 8931);
 const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.mp4': 'video/mp4', '.mkv': 'video/x-matroska', '.ass': 'text/plain', '.srt': 'text/plain', '.svg': 'image/svg+xml', '.png': 'image/png', '.wasm': 'application/wasm', '.zip': 'application/x-zip' };
 
-function sendFile(req, res, file, { cors = false, range = true, expose = true, disposition = null } = {}) {
+function sendFile(req, res, file, { cors = false, range = true, expose = true, disposition = null, throttleBps = 0 } = {}) {
   let stat;
   try { stat = fs.statSync(file); } catch { res.writeHead(404); return res.end('not found'); }
   const type = MIME[path.extname(file)] || 'application/octet-stream';
@@ -39,11 +39,32 @@ function sendFile(req, res, file, { cors = false, range = true, expose = true, d
     if (start > end || start >= stat.size) { res.writeHead(416, { ...headers, 'Content-Range': `bytes */${stat.size}` }); return res.end(); }
     res.writeHead(206, { ...headers, 'Content-Range': `bytes ${start}-${end}/${stat.size}`, 'Content-Length': end - start + 1 });
     if (req.method === 'HEAD') return res.end();
-    return fs.createReadStream(file, { start, end }).pipe(res);
+    return pipeThrottled(fs.createReadStream(file, { start, end }), res, throttleBps);
   }
   res.writeHead(200, { ...headers, 'Content-Length': stat.size });
   if (req.method === 'HEAD') return res.end();
-  fs.createReadStream(file).pipe(res);
+  pipeThrottled(fs.createReadStream(file), res, throttleBps);
+}
+
+// Drip-feed at throttleBps (v1.0.3 growing-file regression: inflate is slow,
+// player must start from the prefix, not wait for Cues at end-of-file).
+function pipeThrottled(stream, res, throttleBps) {
+  if (!throttleBps) return stream.pipe(res);
+  const slice = 64 * 1024;
+  const intervalMs = Math.max(10, (slice / throttleBps) * 1000);
+  let buf = Buffer.alloc(0);
+  let ended = false;
+  const timer = setInterval(() => {
+    if (buf.length) {
+      const out = buf.subarray(0, slice);
+      buf = buf.subarray(out.length);
+      res.write(out);
+    }
+    if (ended && !buf.length) { clearInterval(timer); res.end(); }
+  }, intervalMs);
+  stream.on('data', (c) => { buf = Buffer.concat([buf, c]); });
+  stream.on('end', () => { ended = true; });
+  res.on('close', () => { clearInterval(timer); stream.destroy(); });
 }
 
 const server = http.createServer((req, res) => {
@@ -51,6 +72,8 @@ const server = http.createServer((req, res) => {
   const p = decodeURIComponent(u.pathname);
   const base = `http://127.0.0.1:${port}`;
   if (p.startsWith('/media/')) return sendFile(req, res, path.join(mediaDir, path.basename(p)), { cors: true });
+  // v1.0.3: throttled media (320 KiB/s) — growing-file player-start proof.
+  if (p.startsWith('/slowmedia/')) return sendFile(req, res, path.join(mediaDir, path.basename(p)), { cors: true, throttleBps: 320 * 1024 });
   // v1.0.2 regression: GDrive ddl shape — x-zip + attachment, CORS * but
   // Content-Range NOT exposed (direct chunk probe cannot read total).
   if (p.startsWith('/ddl/')) return sendFile(req, res, path.join(mediaDir, path.basename(p)), { cors: true, expose: false, disposition: 'attachment' });

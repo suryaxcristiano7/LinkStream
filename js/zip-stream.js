@@ -201,6 +201,9 @@ export class ZipInflateEngine extends ChunkEngine {
       let pendingLen = 0;
       let chunkIdx = 0;
       this.inflatedBytes = 0;
+      this._frontier = 0;
+      this._partialStart = 0;
+      this._partialParts = [];
       const flushChunk = async (bytes) => {
         await this._store.writeChunk(chunkIdx, chunkIdx * this.chunkSize, bytes);
         this.bitmap[chunkIdx] = 1;
@@ -226,6 +229,9 @@ export class ZipInflateEngine extends ChunkEngine {
         this.inflatedBytes += chunk.length;
         pending.push(chunk);
         pendingLen += chunk.length;
+        // Frontier: header/tracks/first clusters are readable NOW, not
+        // after a whole chunk flushes (v1.0.3 growing-file start).
+        this._setFrontier(this.inflatedBytes, chunkIdx * this.chunkSize, pending.slice());
         while (pendingLen >= this.chunkSize || (this.inflatedBytes >= this.size && pendingLen > 0)) {
           const want = Math.min(this.chunkSize, this.size - chunkIdx * this.chunkSize);
           if (want <= 0) break;

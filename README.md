@@ -106,8 +106,8 @@ work; page links that block CORS need the Worker.
 ## Tests
 
 ```bash
-node --test tests/*.test.mjs     # 96 unit/fixture tests
-CHROME_BIN=<chrome> node tests/run-scenarios.mjs  # 10 headless scenarios, zero console errors asserted
+node --test tests/*.test.mjs     # 107 unit/fixture tests
+CHROME_BIN=<chrome> node tests/run-scenarios.mjs  # 12 headless scenarios, zero console errors asserted
 node tests/server.mjs 8931       # local Range/CORS server + landing fixtures
 CHROME_BIN=<chrome> node tests/e2e.mjs http://127.0.0.1:8931/ <eval.js> <shot.png>
 ```
@@ -124,6 +124,35 @@ as a candidate with range support. Phone (POVA) playback is the real verdict
 and is not claimed here.
 
 ## Changelog
+
+### v1.0.3 (2026-12-28) — player starts from the inflated prefix
+- Root cause proven by read-offset instrumentation: MKV Cues sit at
+  end-of-file and Mediabunny `getVideoTracks()` follows the SeekHead to read
+  them; on a sequential zip-deflate inflate that read blocked until ~100%
+  (phone log: demux OK, then 33 s stall, play() never started).
+- Growing-file demux: sequential engines expose a readable frontier
+  (partial chunk included, not just flushed 2 MiB bitmap chunks); player
+  uses exact reads (`prefetchProfile:'none'`) and zero-fills
+  not-yet-inflated tail metadata (SeekHead Cues/Tags/Chapters/Attachments
+  targets, parsed from the header prefix). Mediabunny abandons the zeroed
+  index and scans clusters sequentially — tracks/duration from header,
+  MSE-remux streams clusters as they inflate, seek inside the inflated
+  portion works, seek-ahead buffers honestly (never fake zeros for media).
+  Duration from header metadata; if absent, estimated from inflated
+  bitrate and labelled (no tail-scanning `computeDuration` while growing).
+- Milestone logs with timings + inflated % (header-parsed, tracks-known,
+  first-frame); UI shows "Inflating X% — starting playback…" and the chunk
+  panel shows inflated frontier % while growing. Subtitle extraction reads
+  in 512 KiB slices while growing so tracks/cues surface early.
+- Parallel compressed download + prefix inflate evaluated, not adopted:
+  no harness evidence single-connection inflate is the bottleneck (local
+  throttled proof starts at 15% inflated), it would double OPFS usage
+  (compressed + inner ≈ 5.4 GB on the sample) and add a second scheduler/
+  resume surface. Revisit if phone logs show single-connection throttling.
+- Regression `v103-growing`: throttled (320 KiB/s) deflate-zip of a 45 s
+  cues-at-end MKV (EAC3 5.1 + Hindi AAC + ASS/SRT) reaches tracks at 6.7%
+  inflated and first frame at 15.2%, audio switch + subtitle menu work,
+  zero console errors. 107 unit tests, 12 scenarios.
 
 ### v1.0.2 (2026-12-28) — ZIP actually triggers on the real path
 - Root cause: ddl serves `application/x-zip` + `Content-Disposition:
