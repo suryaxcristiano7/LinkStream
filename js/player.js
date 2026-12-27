@@ -1,0 +1,1390 @@
+// LinkStream WasmPlayer — "MX Player in the browser", clean-room.
+// No MX Player code. Open-source parts only, lazy-loaded from jsDelivr:
+//   mediabunny@1.66.8            demux (MKV/MP4/WebM/TS/...), Conversion, sinks
+//   @mediabunny/ac3|dts|truehd   WASM FFmpeg audio decoders (only if codec present)
+//   hls.js@1.7.5                 HLS via MSE (native HLS fallback on Safari)
+//   jassub@2.5.39                libass WASM ASS/SSA rendering (only if ASS used)
+//   matroska-subtitles@3.3.2     embedded MKV subtitle extraction
+//
+// Mode ladder for files: 'mse-remux' -> 'webcodecs' -> 'direct'.
+// Every failure / mode transition emits BOTH log(...) and
+// onState({type:'diagnostic', stage, technique, codec, error,
+//          mediaErrorCode, detail}) for the diagnosis engine.
+// Audio-track failure never stops video: it emits diagnostic +
+// onState({type:'audio-error', ...}) and playback continues muted-by-failure.
+//
+// All browser globals are touched only inside methods, and every CDN import
+// is dynamic, so importing this module in Node does not crash.
+
+// Libraries are VENDORED in ../vendor (exact versions, licenses in
+// vendor/licenses) so GitHub Pages serves everything same-origin: no CDN
+// dependency, no COEP cross-origin failures, works offline after first load.
+const VENDOR = new URL('../vendor/', import.meta.url).href;
+const URLS = {
+  mediabunny: `${VENDOR}mediabunny.min.mjs`,
+  hls: `${VENDOR}hls.min.mjs`,
+  jassub: `${VENDOR}jassub/jassub.js`,
+  matroskaSubtitles: `${VENDOR}matroska-subtitles.min.js`, // browser bundle, global MatroskaSubtitles
+};
+// WASM audio decoder extensions. `bundle` is the package's own ESM bundle,
+// which imports the bare specifier 'mediabunny' — it resolves only if
+// index.html provides an importmap (see tests/player-notes.md). Without an
+// importmap we fall back to the jsDelivr +esm build, whose rewritten
+// mediabunny peer version we discover and adopt as our core instance so the
+// decoder registers into the SAME Mediabunny instance that demuxes.
+const WASM_AUDIO = {
+  ac3:    { pkg: '@mediabunny/ac3',    register: 'registerAc3Decoder',    bundle: 'mediabunny-ac3.min.mjs' },
+  eac3:   { pkg: '@mediabunny/ac3',    register: 'registerAc3Decoder',    bundle: 'mediabunny-ac3.min.mjs' },
+  dts:    { pkg: '@mediabunny/dts',    register: 'registerDtsDecoder',    bundle: 'mediabunny-dts.min.mjs' },
+  truehd: { pkg: '@mediabunny/truehd', register: 'registerTrueHdDecoder', bundle: 'mediabunny-truehd.min.mjs' },
+};
+const REGISTERED = Symbol.for('linkstream.wasmAudioRegistered');
+
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const errStr = (e) => String(e?.message ?? e ?? 'unknown error');
+
+function parseSrtVtt(text) {
+  const cues = [];
+  const norm = text.replace(/\r\n?/g, '\n').replace(/^WEBVTT[^\n]*\n/, '');
+  for (const block of norm.split(/\n\n+/)) {
+    const lines = block.split('\n').filter((l) => l.trim() !== '');
+    const tIdx = lines.findIndex((l) => l.includes('-->'));
+    if (tIdx === -1) continue;
+    const m = lines[tIdx].match(/(\d+):(\d{2}):(\d{2})[.,](\d{1,3})\s*-->\s*(\d+):(\d{2}):(\d{2})[.,](\d{1,3})/)
+      || lines[tIdx].match(/(\d{2}):(\d{2})[.,](\d{1,3})\s*-->\s*(\d{2}):(\d{2})[.,](\d{1,3})/);
+    if (!m) continue;
+    let start, end;
+    if (m.length === 9) {
+      start = (+m[1]) * 3600 + (+m[2]) * 60 + (+m[3]) + (+m[4].padEnd(3, '0')) / 1000;
+      end = (+m[5]) * 3600 + (+m[6]) * 60 + (+m[7]) + (+m[8].padEnd(3, '0')) / 1000;
+    } else {
+      start = (+m[1]) * 60 + (+m[2]) + (+m[3].padEnd(3, '0')) / 1000;
+      end = (+m[4]) * 60 + (+m[5]) + (+m[6].padEnd(3, '0')) / 1000;
+    }
+    const body = lines.slice(tIdx + 1).join('\n')
+      .replace(/<[^>]+>/g, '').replace(/\{\\[^}]*\}/g, '').trim();
+    if (body) cues.push({ start, end, text: body });
+  }
+  return cues.sort((a, b) => a.start - b.start);
+}
+
+function assTime(sec) {
+  const cs = Math.max(0, Math.round(sec * 100));
+  const h = Math.floor(cs / 360000), m = Math.floor(cs / 6000) % 60,
+    s = Math.floor(cs / 100) % 60, c = cs % 100;
+  return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(c).padStart(2, '0')}`;
+}
+
+export class WasmPlayer {
+  constructor({ canvas, video, subtitleCanvas, log = () => {}, onState = () => {} } = {}) {
+    this.canvas = canvas ?? null;
+    this.video = video ?? null;
+    this.subtitleCanvas = subtitleCanvas ?? null;
+    this.log = log;
+    this.onState = onState;
+
+    this.mode = null;               // 'hls' | 'mse-remux' | 'webcodecs' | 'direct'
+    this.tracks = { video: [], audio: [], subtitle: [] };
+    this.duration = NaN;
+    this._paused = true;
+    this._rate = 1;
+    this._volume = 1;
+    this._muted = false;
+    this._gen = 0;                  // session generation; bumped on teardown/seek
+    this._loadGen = 0;              // load generation; subtitle extraction survives seeks
+    this._loadArgs = null;
+    this._mb = null;                // mediabunny module namespace
+    this._input = null;
+    this._videoTrack = null;        // mediabunny InputVideoTrack
+    this._audioTracks = [];         // mediabunny InputAudioTrack[]
+    this._audioId = null;           // selected audio track id (tracks.audio[].id)
+    this._subtitleId = null;
+    this._formatName = '';
+    this._hls = null;
+    this._mse = null;               // {mediaSource, sb, conversion, offset, url, queue}
+    this._wc = null;                // webcodecs session state
+    this._audioCtx = null;
+    this._gain = null;
+    this._subs = new Map();         // id -> {kind:'cues'|'ass', cues, header, complete, fonts}
+    this._subOverlay = null;
+    this._subTimer = null;
+    this._jassub = null;
+    this._jassubCanvas = null;
+    this._lastTimeEmit = 0;
+    this._onVideoError = () => {
+      const code = this.video?.error?.code;
+      this._diag('decode', this.mode ?? 'direct', this.tracks.video[0]?.codec ?? null,
+        new Error(`video element error code=${code}`),
+        'MEDIA_ERR: 1=aborted 2=network 3=decode 4=src-not-supported');
+      this.onState({ type: 'error', error: `video error code=${code}`, mediaErrorCode: code });
+    };
+    this.video?.addEventListener?.('error', this._onVideoError);
+  }
+
+  // ---- diagnostics -------------------------------------------------------
+  _diag(stage, technique, codec, err, detail = '') {
+    const error = errStr(err);
+    this.log(`[diagnostic] stage=${stage} technique=${technique} codec=${codec ?? '-'} error=${error}${detail ? ` detail=${detail}` : ''}`);
+    this.onState({
+      type: 'diagnostic', stage, technique, codec: codec ?? null, error,
+      message: error, mediaErrorCode: this.video?.error?.code ?? null, detail,
+    });
+  }
+
+  _setMode(mode, reason) {
+    const prev = this.mode;
+    this.mode = mode;
+    this.log(`[player] mode ${prev ?? '(none)'} -> ${mode}: ${reason}`);
+    this.onState({ type: 'mode', mode, previousMode: prev, reason });
+    // Canvas shows webcodecs frames; <video> shows everything else.
+    if (this.canvas) this.canvas.style.display = mode === 'webcodecs' ? '' : 'none';
+    if (this.video) this.video.style.display = mode === 'webcodecs' ? 'none' : '';
+  }
+
+  _audioError(codec, err, detail = '') {
+    this._diag('decode', this.mode ?? 'webcodecs', codec, err, detail);
+    this.onState({ type: 'audio-error', codec: codec ?? null, error: errStr(err), message: errStr(err), detail, partial: true, kind: 'audio-codec' });
+    this.log('[player] audio track undecodable — video continues without audio');
+  }
+
+  _proxyUrl(url) {
+    const { proxyBase = '', token = '', engine } = this._loadArgs ?? {};
+    if (!url) return url;
+    if (engine?.proxyUrl) { try { return engine.proxyUrl(url); } catch { /* fall through */ } }
+    // With a chunk engine, `url` is already the routed fetchUrl (direct or
+    // proxied, per ChunkEngine.probe) — never proxy it a second time.
+    if (engine) return url;
+    if (!proxyBase || url.startsWith('blob:') || url.startsWith('data:')) return url;
+    const base = String(proxyBase).replace(/\/+$/, '');
+    if (url.startsWith(base)) return url;
+    // Worker contract (same as chunk-engine proxyUrlFor): {base}/proxy?url=<enc>[&token=]
+    return `${base}/proxy?url=${encodeURIComponent(url)}` +
+      (token ? `&token=${encodeURIComponent(token)}` : '');
+  }
+
+  // ---- public state ------------------------------------------------------
+  get paused() {
+    if (this.mode === 'webcodecs') return this._paused;
+    return this.video ? this.video.paused : this._paused;
+  }
+
+  get currentTime() {
+    if (this.mode === 'webcodecs') return this._wcClock();
+    if (this.mode === 'mse-remux' && this.video) return (this._mse?.offset ?? 0) + this.video.currentTime;
+    return this.video?.currentTime ?? 0;
+  }
+
+  // ---- load --------------------------------------------------------------
+  async load({ engine = null, url = '', filename = '', kind = 'file', proxyBase = '', token = '' } = {}) {
+    this._teardownSession();
+    this._loadGen++;
+    this._loadArgs = { engine, url, filename, kind, proxyBase, token };
+    this.tracks = { video: [], audio: [], subtitle: [] };
+    this.duration = NaN;
+    this._subs.clear();
+    this._subtitleId = null;
+    this._paused = true;
+    const gen = this._gen;
+    this.log(`[player] load kind=${kind} file=${filename || url} engine=${engine ? 'chunk-engine' : 'none (range fetch)'}`);
+    try {
+      if (kind === 'hls') await this._loadHls(url, gen);
+      else if (kind === 'dash') {
+        this._diag('hls', 'dash', null, new Error('DASH playback not implemented in WasmPlayer (no dash.js)'),
+          'falling back to direct <video>; Safari may play it, Chrome will not');
+        await this._loadDirect('DASH not supported by WasmPlayer');
+      }
+      else await this._loadFile(gen);
+    } catch (err) {
+      this._diag('demux', kind, null, err, 'load() failed; attempting direct playback');
+      try { await this._loadDirect(`load failure: ${errStr(err)}`); }
+      catch (err2) {
+        this._diag('decode', 'direct', null, err2, 'direct fallback also failed');
+        this.onState({ type: 'error', error: errStr(err2), mediaErrorCode: this.video?.error?.code ?? null });
+        throw err2;
+      }
+    }
+    this._startSubtitleLoop();
+    return { mode: this.mode, tracks: this.tracks, duration: this.duration };
+  }
+
+  async _loadDirect(reason) {
+    const { url } = this._loadArgs;
+    if (!this.video) throw new Error('direct mode needs a <video> element');
+    if (!url) throw new Error('direct mode needs a URL (engine-only source cannot be handed to <video>)');
+    this._setMode('direct', reason);
+    this.video.src = this._proxyUrl(url);
+    this.video.playbackRate = this._rate;
+    this.video.volume = this._muted ? 0 : this._volume;
+    this.video.muted = this._muted;
+    await new Promise((resolve) => {
+      const done = () => { cleanup(); resolve(); };
+      const cleanup = () => {
+        this.video.removeEventListener('loadedmetadata', done);
+        this.video.removeEventListener('error', done);
+        clearTimeout(timer);
+      };
+      const timer = setTimeout(done, 15000);
+      this.video.addEventListener('loadedmetadata', done);
+      this.video.addEventListener('error', done);
+      this.video.load?.();
+    });
+    if (Number.isFinite(this.video.duration)) this.duration = this.video.duration;
+    if (this.video.error) {
+      this._diag('decode', 'direct', this.tracks.video[0]?.codec ?? null,
+        new Error(`direct playback error code=${this.video.error.code}`), reason);
+    }
+  }
+
+  // ---- HLS ---------------------------------------------------------------
+  async _loadHls(url, gen) {
+    const src = this._proxyUrl(url);
+    let Hls = null;
+    try {
+      Hls = (await import(/* @vite-ignore */ URLS.hls)).default;
+    } catch (err) {
+      this._diag('hls', 'hls.js-import', null, err, 'CDN import failed; trying native HLS');
+    }
+    if (Hls?.isSupported?.()) {
+      this._setMode('hls', 'hls.js (MSE) supported');
+      const hls = new Hls({ enableWorker: true });
+      this._hls = hls;
+      hls.on(Hls.Events.ERROR, (_evt, data) => {
+        const code = data?.response?.code ?? data?.networkDetails?.status ?? null;
+        this._diag('hls', 'hls.js', null,
+          new Error(`${data?.type}/${data?.details}${code ? ` HTTP ${code}` : ''}`),
+          `fatal=${!!data?.fatal} url=${data?.url ?? data?.frag?.url ?? ''}`);
+        if (!data?.fatal) return;
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) { this.log('[hls] fatal network error -> startLoad() retry'); hls.startLoad(); }
+        else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) { this.log('[hls] fatal media error -> recoverMediaError()'); hls.recoverMediaError(); }
+        else {
+          this._diag('hls', 'hls.js', null, new Error('unrecoverable fatal error'), 'falling back to native/direct');
+          hls.destroy(); if (this._hls === hls) this._hls = null;
+          this._loadDirect('hls.js unrecoverable').catch((e) => this.onState({ type: 'error', error: errStr(e) }));
+        }
+      });
+      const syncTracks = () => {
+        this.tracks.audio = (hls.audioTracks ?? []).map((t, i) => ({
+          id: i, codec: t.audioCodec ?? null, language: t.lang ?? 'und',
+          label: t.name ?? t.lang ?? `Audio ${i + 1}`, channels: t.channels ?? null,
+          sampleRate: null, width: null, height: null, canDecode: true,
+        }));
+        this.tracks.subtitle = (hls.subtitleTracks ?? []).map((t, i) => ({
+          id: i, codec: 'webvtt', language: t.lang ?? 'und',
+          label: t.name ?? t.lang ?? `Subtitle ${i + 1}`, channels: null,
+          sampleRate: null, width: null, height: null, canDecode: true,
+        }));
+        this._audioId = hls.audioTrack;
+        this.onState({ type: 'tracks', tracks: this.tracks });
+      };
+      hls.on(Hls.Events.MANIFEST_PARSED, (_e, data) => {
+        this.tracks.video = (data?.levels ?? []).map((l, i) => ({
+          id: i, codec: l.videoCodec ?? null, language: 'und',
+          label: `${l.width ?? '?'}x${l.height ?? '?'}`, channels: null, sampleRate: null,
+          width: l.width ?? null, height: l.height ?? null, canDecode: true,
+        }));
+        syncTracks();
+      });
+      hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, syncTracks);
+      hls.on(Hls.Events.SUBTITLE_TRACKS_UPDATED, syncTracks);
+      hls.attachMedia(this.video);
+      hls.loadSource(src);
+      this.video.playbackRate = this._rate;
+      await new Promise((resolve) => {
+        const done = () => { this.video.removeEventListener('loadedmetadata', done); clearTimeout(t); resolve(); };
+        const t = setTimeout(done, 20000);
+        this.video.addEventListener('loadedmetadata', done);
+      });
+      if (gen !== this._gen) return;
+      if (Number.isFinite(this.video.duration)) this.duration = this.video.duration;
+      return;
+    }
+    if (this.video?.canPlayType?.('application/vnd.apple.mpegurl')) {
+      this._setMode('hls', 'native HLS (Safari); hls.js MSE unsupported');
+      this.video.src = src;
+      return;
+    }
+    this._diag('hls', 'hls.js', null, new Error('hls.js unsupported and no native HLS'), 'falling back to direct');
+    await this._loadDirect('HLS unsupported on this browser');
+  }
+
+  // ---- file: demux via Mediabunny ---------------------------------------
+  async _importMediabunny(url = URLS.mediabunny) {
+    if (this._mb && this._mbUrl === url) return this._mb;
+    this._mb = await import(/* @vite-ignore */ url);
+    this._mbUrl = url;
+    return this._mb;
+  }
+
+  async _engineSize() {
+    const { engine, url } = this._loadArgs;
+    if (engine) {
+      const size = engine.getSize ? await engine.getSize()
+        : engine.size ?? engine.totalSize ?? engine.fileSize ?? engine.length;
+      if (Number.isFinite(size) && size > 0) return size;
+      this.log('[player] engine did not expose size (getSize()/size/totalSize); probing URL');
+    }
+    if (!url) throw new Error('no engine size and no URL to probe');
+    const res = await fetch(this._proxyUrl(url), { headers: { Range: 'bytes=0-0' } });
+    const range = res.headers.get('content-range');
+    const total = range?.match(/\/(\d+)\s*$/)?.[1] ?? res.headers.get('content-length');
+    try { await res.body?.cancel(); } catch { /* ignore */ }
+    if (!total) throw new Error(`cannot determine file size (HTTP ${res.status}, no Content-Range/Length)`);
+    return Number(total);
+  }
+
+  async _readRange(start, end) {
+    const { engine, url } = this._loadArgs;
+    if (engine?.read) {
+      const data = await engine.read(start, end);
+      return data instanceof Uint8Array ? data : new Uint8Array(data);
+    }
+    const res = await fetch(this._proxyUrl(url), { headers: { Range: `bytes=${start}-${end - 1}` } });
+    if (!res.ok && res.status !== 206) throw new Error(`range read HTTP ${res.status} for bytes ${start}-${end - 1}`);
+    return new Uint8Array(await res.arrayBuffer());
+  }
+
+  async _buildInput() {
+    const mb = this._mb;
+    const { engine, url } = this._loadArgs;
+    let source;
+    if (engine?.read) {
+      const size = await this._engineSize();
+      this.log(`[player] CustomSource over chunk engine, size=${size}`);
+      source = new mb.CustomSource({
+        getSize: async () => size,
+        read: (start, end) => this._readRange(start, end),
+        prefetchProfile: 'network',
+        handleUnhandledError: (e) => this._diag('demux', 'custom-source', null, e, 'unhandled source read error'),
+      });
+    } else if (url) {
+      this.log('[player] UrlSource range reader (no chunk engine)');
+      source = new mb.UrlSource(this._proxyUrl(url));
+    } else {
+      throw new Error('load() needs either engine.read() or a url');
+    }
+    this._input?.dispose?.();
+    this._input = new mb.Input({ formats: mb.ALL_FORMATS, source });
+    return this._input;
+  }
+
+  async _probeTracks() {
+    const input = this._input;
+    const [videoTracks, audioTracks] = await Promise.all([
+      input.getVideoTracks(), input.getAudioTracks(),
+    ]);
+    this._videoTrack = videoTracks[0] ?? null;
+    this._audioTracks = audioTracks;
+    const describe = async (t, kind) => {
+      const [codec, codecString, language, name, canDecode] = await Promise.all([
+        t.getCodec(), t.getCodecParameterString(), t.getLanguageCode(), t.getName(),
+        t.canDecode().catch(() => false),
+      ]);
+      const base = {
+        id: t.id, codec, codecString, language: language ?? 'und',
+        label: name || language || `${kind} ${t.number}`,
+        channels: null, sampleRate: null, width: null, height: null, canDecode,
+      };
+      if (kind === 'video') {
+        base.width = await t.getDisplayWidth().catch(() => null);
+        base.height = await t.getDisplayHeight().catch(() => null);
+      } else {
+        base.channels = await t.getNumberOfChannels().catch(() => null);
+        base.sampleRate = await t.getSampleRate().catch(() => null);
+      }
+      return base;
+    };
+    this.tracks.video = await Promise.all(videoTracks.map((t) => describe(t, 'video')));
+    this.tracks.audio = await Promise.all(audioTracks.map((t) => describe(t, 'audio')));
+    // Mediabunny 1.66.8 exposes no input subtitle tracks (verified in its
+    // .d.ts: no InputSubtitleTrack / getSubtitleTracks). Embedded subtitles
+    // come from matroska-subtitles below; external files via loadSubtitleFile.
+    if (!this.tracks.subtitle.length) this.tracks.subtitle = [];
+    if (this._audioId == null || !this.tracks.audio.some((t) => t.id === this._audioId)) {
+      this._audioId = this.tracks.audio[0]?.id ?? null;
+    }
+    this.log(`[player] tracks video=${JSON.stringify(this.tracks.video)} audio=${JSON.stringify(this.tracks.audio)}`);
+    this.onState({ type: 'tracks', tracks: this.tracks });
+  }
+
+  async _registerWasmAudio(codecs) {
+    // Returns true if the core Mediabunny instance was swapped (caller must
+    // rebuild Input + tracks so demux uses the instance decoders registered in).
+    const byPkg = new Map();
+    for (const c of codecs) if (WASM_AUDIO[c] && !byPkg.has(WASM_AUDIO[c].pkg)) byPkg.set(WASM_AUDIO[c].pkg, c);
+    const needed = [...byPkg.values()];
+    if (!needed.length) return false;
+    globalThis[REGISTERED] ??= new Set();
+    let swapped = false;
+    for (const codec of needed) {
+      const spec = WASM_AUDIO[codec];
+      if (globalThis[REGISTERED].has(spec.pkg) && !swapped) {
+        this.log(`[player] WASM decoder ${spec.pkg} already registered`);
+        continue;
+      }
+      try {
+        const mod = await import(/* @vite-ignore */ `${VENDOR}${spec.bundle}`);
+        if (typeof mod[spec.register] !== 'function') throw new Error(`${spec.register} export missing`);
+        mod[spec.register]();
+        globalThis[REGISTERED].add(spec.pkg);
+        this.log(`[player] registered WASM ${codec} decoder via importmap bundle ${spec.pkg}@1.66.8`);
+        continue;
+      } catch (err) {
+        this._diag('decode', 'wasm-decoder-register', codec, err,
+          `${spec.pkg} vendored bundle import failed (check vendor/ files + importmap)`);
+        this._audioError(codec, err, `WASM ${codec} decoder failed to load from vendor bundle ${spec.bundle}`);
+      }
+    }
+    return swapped;
+  }
+
+  async _loadFile(gen) {
+    await this._importMediabunny();
+    await this._buildInput();
+    let canRead = false;
+    try {
+      canRead = await this._input.canRead();
+      const format = canRead ? await this._input.getFormat().catch(() => null) : null;
+      this._formatName = format?.name ?? '';
+      this.log(`[player] demux canRead=${canRead} format=${this._formatName || 'unknown'}`);
+    } catch (err) {
+      const msg = errStr(err);
+      const hint = /moov|index|truncat|unexpected end|eof/i.test(msg)
+        ? 'index/moov missing or truncated (file incomplete or moov at end not yet downloaded)'
+        : 'unsupported container or corrupt header';
+      this._diag('demux', 'mediabunny', null, err, hint);
+    }
+    if (!canRead) {
+      this._diag('demux', 'mediabunny', null,
+        new Error('unsupported container (Mediabunny canRead=false)'),
+        `file=${this._loadArgs.filename}; falling back to direct <video>`);
+      await this._loadDirect('unsupported container for Mediabunny demux');
+      return;
+    }
+
+    await this._probeTracks();
+    // Lazy WASM decoders only for codecs actually present.
+    await this._registerWasmAudio(this.tracks.audio.map((t) => t.codec));
+    // Re-probe: canDecode() flips once a WASM decoder is registered.
+    if (this.tracks.audio.some((t) => WASM_AUDIO[t.codec])) await this._probeTracks();
+    if (gen !== this._gen) return;
+
+    try {
+      this.duration = await this._input.getDurationFromMetadata()
+        ?? await this._input.computeDuration();
+    } catch (err) {
+      this._diag('demux', 'mediabunny-duration', null, err, 'duration unknown; seek bar may be limited');
+      this.duration = NaN;
+    }
+    this.log(`[player] duration=${this.duration}`);
+
+    const vInfo = this.tracks.video[0];
+    const aInfo = this.tracks.audio.find((t) => t.id === this._audioId);
+    if (aInfo && !aInfo.canDecode) {
+      this._audioError(aInfo.codec,
+        new Error(`audio codec ${aInfo.codec} (${aInfo.codecString ?? ''}) not decodable after WASM registration attempt`),
+        'video will play without this audio track; user can switch audio track');
+    }
+    if (!vInfo) {
+      this._diag('decode', 'direct', aInfo?.codec ?? null,
+        new Error('no video track'), 'audio-only file; using direct <video> playback');
+      await this._loadDirect('audio-only file');
+      this._maybeExtractEmbeddedSubs(gen);
+      return;
+    }
+
+    // Mode ladder: MSE-remux -> WebCodecs -> direct. Each failure is logged
+    // with why, then the next mode is tried.
+    const mseReason = await this._mseEligibility(vInfo, aInfo);
+    if (mseReason === null) {
+      try {
+        await this._mseStart(0, gen);
+        this._setMode('mse-remux', 'fragmented-MP4 remux/transcode into MediaSource');
+        this._maybeExtractEmbeddedSubs(gen);
+        return;
+      } catch (err) {
+        this._diag('mse', 'mse-remux', vInfo.codec, err, 'MSE remux failed; falling back to WebCodecs canvas');
+        this._teardownMse();
+        await this._buildInput().catch(() => {});
+        await this._probeTracks().catch(() => {});
+      }
+    } else {
+      this._diag('mse', 'mse-remux', vInfo.codec, new Error(mseReason), 'skipping MSE; trying WebCodecs canvas');
+    }
+    if (gen !== this._gen) return;
+
+    try {
+      await this._webcodecsStart(0, gen);
+      this._setMode('webcodecs', 'VideoDecoder -> canvas, AudioBufferSink -> WebAudio clock');
+    } catch (err) {
+      this._diag('webcodecs', 'webcodecs', vInfo.codec, err, 'WebCodecs failed; falling back to direct <video>');
+      this._teardownWebcodecs();
+      await this._loadDirect(`WebCodecs unavailable: ${errStr(err)}`);
+    }
+    this._maybeExtractEmbeddedSubs(gen);
+  }
+
+  async _registerAacEncoder() {
+    // WASM AAC encoder (lazy, ~1.1MB) so EAC3/DTS/etc can transcode to AAC
+    // for MSE even where Chrome has no native AAC encoder.
+    try {
+      const mod = await import(/* @vite-ignore */ `${VENDOR}mediabunny-aac-encoder.min.mjs`);
+      if (typeof mod.registerAacEncoder !== 'function') throw new Error('registerAacEncoder export missing');
+      mod.registerAacEncoder();
+      const ok = await this._mb.canEncodeAudio('aac').catch(() => false);
+      this.log(`[player] registered WASM AAC encoder, canEncodeAudio(aac)=${ok}`);
+      return ok;
+    } catch (err) {
+      this._diag('decode', 'wasm-aac-encoder', 'aac', err, 'WASM AAC encoder failed to load; MSE will try Opus');
+      return false;
+    }
+  }
+
+  // ---- MSE remux ---------------------------------------------------------
+  async _mseEligibility(vInfo, aInfo) {
+    if (typeof MediaSource === 'undefined') return 'MediaSource undefined';
+    if (!this.video) return 'no <video> element';
+    if (!['avc', 'hevc', 'vp9', 'av1'].includes(vInfo.codec)) {
+      return `video codec ${vInfo.codec} cannot be copied into fragmented MP4`;
+    }
+    const vCodecStr = vInfo.codecString;
+    if (!vCodecStr) return 'no video codec parameter string for MSE mime type';
+    // Audio: copy if AAC, else transcode (WASM/native decode -> AAC encode).
+    let aCodecStr = null;
+    this._mseAudioCodec = null;
+    if (aInfo) {
+      if (!aInfo.canDecode) return `audio codec ${aInfo.codec} undecodable, cannot transcode for MSE`;
+      if (aInfo.codec === 'aac') { aCodecStr = aInfo.codecString || 'mp4a.40.2'; this._mseAudioCodec = 'copy'; }
+      else if (await this._mb.canEncodeAudio('aac').catch(() => false)) { aCodecStr = 'mp4a.40.2'; this._mseAudioCodec = 'aac'; }
+      else if (await this._registerAacEncoder()) { aCodecStr = 'mp4a.40.2'; this._mseAudioCodec = 'aac'; }
+      else if (await this._mb.canEncodeAudio('opus').catch(() => false)) { aCodecStr = 'opus'; this._mseAudioCodec = 'opus'; }
+      else return `no AAC/Opus encoder available to transcode ${aInfo.codec} for MSE`;
+    }
+    const mime = `video/mp4; codecs="${vCodecStr}${aCodecStr ? `,${aCodecStr}` : ''}"`;
+    if (!MediaSource.isTypeSupported(mime)) return `MediaSource.isTypeSupported(${mime})=false`;
+    this._mseMime = mime;
+    this.log(`[player] MSE eligible mime=${mime} audio=${this._mseAudioCodec ?? 'none'}`);
+    return null;
+  }
+
+  async _mseStart(startAt, gen) {
+    const mb = this._mb;
+    this._teardownMse();
+    const mediaSource = new MediaSource();
+    const url = URL.createObjectURL(mediaSource);
+    const state = {
+      mediaSource, url, offset: startAt, sb: null, conversion: null,
+      queue: Promise.resolve(), done: false, error: null,
+    };
+    this._mse = state;
+    this.video.src = url;
+    this.video.playbackRate = this._rate;
+    this.video.volume = this._muted ? 0 : this._volume;
+    this.video.muted = this._muted;
+    this.video.preload = 'auto';
+
+    await new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error('MediaSource sourceopen timeout (10s)')), 10000);
+      mediaSource.addEventListener('sourceopen', () => { clearTimeout(t); resolve(); }, { once: true });
+    });
+    if (gen !== this._gen) throw new Error('superseded');
+    if (Number.isFinite(this.duration)) {
+      try { mediaSource.duration = Math.max(0, this.duration - startAt); } catch { /* live-ish */ }
+    }
+    const sb = mediaSource.addSourceBuffer(this._mseMime);
+    state.sb = sb;
+    sb.mode = 'segments';
+
+    const append = (data) => {
+      state.queue = state.queue.then(() => new Promise((resolve, reject) => {
+        if (gen !== this._gen || state.error) return resolve();
+        const onUpdate = () => { cleanup(); resolve(); };
+        const onError = (e) => {
+          cleanup();
+          const err = new Error(`SourceBuffer append error (video.error=${this.video?.error?.code ?? 'none'})`);
+          state.error = err;
+          this._diag('mse', 'sourcebuffer-append', this.tracks.video[0]?.codec ?? null, err,
+            `buffered=${this._bufferedRanges()} currentTime=${this.video?.currentTime}`);
+          reject(err);
+        };
+        const cleanup = () => {
+          sb.removeEventListener('updateend', onUpdate);
+          sb.removeEventListener('error', onError);
+        };
+        sb.addEventListener('updateend', onUpdate);
+        sb.addEventListener('error', onError);
+        try {
+          // Quota guard: drop media far behind the playhead.
+          const ct = this.video.currentTime;
+          if (sb.buffered.length && ct > 60 && sb.buffered.start(0) < ct - 45 && !sb.updating) {
+            sb.remove(sb.buffered.start(0), ct - 30);
+            sb.addEventListener('updateend', () => { try { sb.appendBuffer(data); } catch (e) { onError(e); } }, { once: true });
+          } else {
+            sb.appendBuffer(data);
+          }
+        } catch (e) { onError(e); }
+      }));
+      return state.queue;
+    };
+
+    const writable = new WritableStream({
+      write: (chunk) => append(chunk.data), // backpressure throttles Conversion
+    });
+    const output = new mb.Output({
+      format: new mb.Mp4OutputFormat({ fastStart: 'fragmented', minimumFragmentDuration: 1 }),
+      target: new mb.StreamTarget(writable),
+    });
+    const audioId = this._audioId;
+    const conversion = await mb.Conversion.init({
+      input: this._input,
+      output,
+      tracks: 'all',
+      video: (track) => (track === this._videoTrack ? {} : { discard: true }),
+      audio: (track) => {
+        if (track.id !== audioId) return { discard: true };
+        if (this._mseAudioCodec === 'copy') return {};
+        return {
+          codec: this._mseAudioCodec,
+          quality: mb.QUALITY_HIGH,
+          numberOfChannels: Math.min(2, this.tracks.audio.find((t) => t.id === audioId)?.channels ?? 2),
+          forceTranscode: true,
+        };
+      },
+      trim: startAt > 0 ? { start: startAt } : undefined,
+      showWarnings: false,
+    });
+    state.conversion = conversion;
+    if (!conversion.isValid) {
+      const reasons = conversion.discardedTracks.map((d) => `${d.track.type}:${d.reason}`).join(', ');
+      throw new Error(`Conversion invalid; discarded: ${reasons || 'unknown'}`);
+    }
+    for (const d of conversion.discardedTracks) {
+      // discarded_by_user is our own track selection, not an error.
+      if (d.reason === 'discarded_by_user') this.log(`[player] conversion discards unselected ${d.track.type} track id=${d.track.id}`);
+      else this._diag('mse', 'conversion', null, new Error(`track discarded: ${d.reason}`), `type=${d.track.type} id=${d.track.id}`);
+    }
+
+    // Drive conversion in slices, keeping ~45 s buffered ahead of playhead.
+    state.driver = (async () => {
+      try {
+        let until = startAt + 45;
+        for (;;) {
+          if (gen !== this._gen) return;
+          await conversion.execute({ until });
+          if (conversion.state === 'done') break;
+          const aheadUntil = startAt + this.video.currentTime + 45;
+          if (aheadUntil <= until + 1) {
+            // Enough buffered ahead (incl. while paused): wait, don't
+            // convert the whole file up front.
+            await new Promise((r) => setTimeout(r, 500));
+            continue;
+          }
+          until = aheadUntil;
+          this.onState({ type: 'buffering', buffered: this._bufferedRanges() });
+        }
+        state.done = true;
+        await state.queue.catch(() => {});
+        if (mediaSource.readyState === 'open' && gen === this._gen) {
+          try { mediaSource.endOfStream(); } catch { /* already ended */ }
+        }
+        this.log('[player] MSE conversion complete, endOfStream');
+      } catch (err) {
+        if (gen !== this._gen || conversion.state === 'canceled') return;
+        state.error = err;
+        this._diag('mse', 'conversion-execute', this.tracks.video[0]?.codec ?? null, err,
+          'remux/transcode failed mid-stream');
+        this.onState({ type: 'error', error: errStr(err), mediaErrorCode: this.video?.error?.code ?? null });
+      }
+    })();
+
+    // First-frame gate: metadata + some buffered data, or fail to ladder.
+    await new Promise((resolve, reject) => {
+      const deadline = setTimeout(() => {
+        cleanup();
+        reject(new Error(`MSE first frame timeout (20s) buffered=${this._bufferedRanges()} conversion=${conversion.state}`));
+      }, 20000);
+      const check = () => {
+        if (state.error) { cleanup(); reject(state.error); return; }
+        if (this.video.readyState >= 2 && sb.buffered.length) { cleanup(); resolve(); }
+      };
+      const cleanup = () => { clearTimeout(deadline); clearInterval(iv); };
+      const iv = setInterval(check, 200);
+      check();
+    });
+    this.log(`[player] MSE ready at offset=${startAt} buffered=${this._bufferedRanges()}`);
+  }
+
+  _bufferedRanges() {
+    try {
+      const b = this.video?.buffered;
+      if (!b?.length) return '[]';
+      return Array.from({ length: b.length }, (_, i) => `${b.start(i).toFixed(1)}-${b.end(i).toFixed(1)}`).join(',');
+    } catch { return '[?]'; }
+  }
+
+  _teardownMse() {
+    const s = this._mse;
+    if (!s) return;
+    this._mse = null;
+    s.conversion?.cancel?.().catch(() => {});
+    try { if (s.mediaSource.readyState === 'open') s.mediaSource.endOfStream(); } catch { /* ignore */ }
+    if (s.url) URL.revokeObjectURL(s.url);
+  }
+
+  // ---- WebCodecs canvas player ------------------------------------------
+  _ensureAudioCtx() {
+    if (!this._audioCtx) {
+      const AC = globalThis.AudioContext || globalThis.webkitAudioContext;
+      if (!AC) return null;
+      this._audioCtx = new AC({ latencyHint: 'playback' });
+      this._gain = this._audioCtx.createGain();
+      this._gain.gain.value = this._muted ? 0 : this._volume;
+      // Destination handles channel interpretation/downmix (5.1 -> stereo).
+      this._gain.channelCountMode = 'max';
+      this._gain.connect(this._audioCtx.destination);
+    }
+    return this._audioCtx;
+  }
+
+  _wcClock() {
+    const wc = this._wc;
+    if (!wc) return 0;
+    if (wc.audioOk && this._audioCtx) {
+      return wc.startMedia + (this._audioCtx.currentTime - wc.startCtx) * this._rate;
+    }
+    if (this._paused) return wc.frozenAt;
+    return wc.frozenAt + ((performance.now() - wc.wallStart) / 1000) * this._rate;
+  }
+
+  async _webcodecsStart(startAt, gen) {
+    if (!this.canvas) throw new Error('webcodecs mode needs a canvas');
+    if (typeof VideoDecoder === 'undefined') {
+      this._diag('webcodecs', 'webcodecs', this.tracks.video[0]?.codec ?? null,
+        new Error('VideoDecoder undefined'), 'WebCodecs unavailable (insecure context or old browser)');
+      throw new Error('VideoDecoder undefined');
+    }
+    const track = this._videoTrack;
+    const vInfo = this.tracks.video[0];
+    const config = await track.getDecoderConfig();
+    if (!config) throw new Error(`no VideoDecoderConfig for codec ${vInfo.codec}`);
+    config.hardwareAcceleration = 'prefer-hardware';
+    const support = await VideoDecoder.isConfigSupported(config).catch((e) => ({ supported: false, error: e }));
+    if (!support.supported) {
+      const isMain10 = /^hev1\.2\.|^hvc1\.2\./.test(config.codec);
+      this._diag('decode', 'webcodecs-isConfigSupported', vInfo.codec,
+        new Error(`VideoDecoder.isConfigSupported=false for ${config.codec} ${config.codedWidth}x${config.codedHeight}`),
+        isMain10
+          ? 'HEVC Main10 not decodable via WebCodecs on this device (common on Android Chrome without HEVC HW path); MSE/direct may still work'
+          : 'codec/profile not decodable via WebCodecs on this device');
+      throw new Error(`WebCodecs cannot decode ${config.codec}`);
+    }
+    this.log(`[player] WebCodecs config ${JSON.stringify({ ...config, description: config.description ? `<${config.description.byteLength}B>` : undefined })}`);
+
+    this._teardownWebcodecs();
+    const width = vInfo.width || config.codedWidth || 1280;
+    const height = vInfo.height || config.codedHeight || 720;
+    this.canvas.width = width;
+    this.canvas.height = height;
+    const ctx2d = this.canvas.getContext('2d');
+
+    const aTrack = this._audioTracks.find((t) => t.id === this._audioId) ?? null;
+    const aInfo = this.tracks.audio.find((t) => t.id === this._audioId);
+    const audioOk = !!(aTrack && aInfo?.canDecode && this._ensureAudioCtx());
+    if (aTrack && !audioOk) {
+      this._audioError(aInfo?.codec, new Error('audio track not decodable in WebCodecs mode'),
+        'continuing video-only with performance.now() clock');
+    }
+
+    const wc = {
+      gen, frames: [], decoder: null, sources: new Set(), audioOk,
+      startMedia: startAt, startCtx: 0, frozenAt: startAt, wallStart: performance.now(),
+      videoDone: false, audioDone: !audioOk, raf: 0, lastPresented: -1, buffering: false,
+    };
+    this._wc = wc;
+
+    const decoder = new VideoDecoder({
+      output: (frame) => {
+        if (gen !== this._gen) { frame.close(); return; }
+        wc.frames.push(frame);
+        wc.frames.sort((a, b) => a.timestamp - b.timestamp);
+        while (wc.frames.length > 24) wc.frames.shift().close(); // bound memory
+      },
+      error: (err) => {
+        this._diag('webcodecs', 'videodecoder', vInfo.codec, err, 'decode error mid-stream');
+        this.onState({ type: 'error', error: errStr(err) });
+      },
+    });
+    wc.decoder = decoder;
+    decoder.configure(config);
+
+    // Video packet pump with decode-queue backpressure.
+    wc.videoPump = (async () => {
+      try {
+        const sink = new this._mb.EncodedPacketSink(track);
+        const key = await sink.getKeyPacket(startAt, { verifyKeyPackets: true })
+          ?? await sink.getFirstKeyPacket();
+        if (!key) throw new Error('no key packet found for seek target');
+        this.log(`[player] webcodecs video from key packet t=${key.timestamp.toFixed(3)}`);
+        for await (const packet of sink.packets(key)) {
+          if (gen !== this._gen) return;
+          if (packet.timestamp + packet.duration < startAt && packet.type !== 'key') continue;
+          while (decoder.decodeQueueSize > 8 && gen === this._gen) {
+            await new Promise((r) => setTimeout(r, 10));
+          }
+          if (gen !== this._gen) return;
+          decoder.decode(packet.toEncodedVideoChunk());
+          // Don't run unboundedly ahead of the clock (memory + engine reads).
+          while (gen === this._gen && packet.timestamp - this._wcClock() > 12 && !this._paused) {
+            await new Promise((r) => setTimeout(r, 100));
+          }
+          if (this._paused && packet.timestamp - startAt > 12) {
+            while (this._paused && gen === this._gen) await new Promise((r) => setTimeout(r, 100));
+          }
+        }
+        await decoder.flush().catch(() => {});
+        wc.videoDone = true;
+      } catch (err) {
+        if (gen !== this._gen) return;
+        this._diag('webcodecs', 'video-packet-pump', vInfo.codec, err, 'packet iteration/decode failed');
+        this.onState({ type: 'error', error: errStr(err) });
+      }
+    })();
+
+    // Audio pump: AudioBufferSink (Mediabunny decodes, incl. WASM-registered
+    // AC3/EAC3/DTS/TrueHD) -> AudioBufferSourceNodes on the AudioContext
+    // clock, which is the A/V master clock.
+    if (audioOk) {
+      const actx = this._audioCtx;
+      wc.startCtx = actx.currentTime + 0.15;
+      wc.audioPump = (async () => {
+        try {
+          const sink = new this._mb.AudioBufferSink(aTrack);
+          for await (const { buffer, timestamp } of sink.buffers(startAt)) {
+            if (gen !== this._gen) return;
+            const when = wc.startCtx + (timestamp - startAt) / this._rate;
+            // Keep ~3 s scheduled ahead; pause iteration beyond that.
+            while (gen === this._gen && when - actx.currentTime > 3) {
+              await new Promise((r) => setTimeout(r, 100));
+            }
+            if (gen !== this._gen) return;
+            const src = actx.createBufferSource();
+            src.buffer = buffer;
+            src.playbackRate.value = this._rate;
+            src.channelCountMode = 'max';
+            src.connect(this._gain);
+            src.onended = () => wc.sources.delete(src);
+            wc.sources.add(src);
+            src.start(Math.max(when, actx.currentTime + 0.01));
+          }
+          wc.audioDone = true;
+        } catch (err) {
+          if (gen !== this._gen) return;
+          wc.audioOk = false;
+          wc.frozenAt = this._wcClock();
+          wc.wallStart = performance.now();
+          this._audioError(aInfo?.codec, err, 'audio decode/schedule failed mid-stream; video continues');
+        }
+      })();
+    }
+
+    // Presentation loop: present newest frame with timestamp <= clock,
+    // drop frames that are hopelessly late.
+    const present = () => {
+      if (gen !== this._gen || this._wc !== wc) return;
+      wc.raf = requestAnimationFrame(present);
+      const now = this._wcClock();
+      let chosen = null;
+      // While paused (initial load / seek), show the earliest frame as poster
+      // even though the frozen clock sits slightly before its timestamp.
+      if (this._paused && wc.frames.length && wc.lastPresented < startAt) {
+        chosen = wc.frames.shift();
+        try { ctx2d.drawImage(chosen, 0, 0, width, height); } catch { /* ignore */ }
+        wc.lastPresented = chosen.timestamp / 1e6;
+        chosen.close();
+        chosen = null;
+      }
+      while (wc.frames.length && wc.frames[0].timestamp / 1e6 <= now + 0.001) {
+        if (chosen) chosen.close();
+        chosen = wc.frames.shift();
+      }
+      if (chosen) {
+        const t = chosen.timestamp / 1e6;
+        if (now - t < 1.0 || wc.lastPresented < 0) {
+          try { ctx2d.drawImage(chosen, 0, 0, width, height); } catch { /* frame closed */ }
+          wc.lastPresented = t;
+        }
+        chosen.close();
+      }
+      const starved = !this._paused && !wc.frames.length && !wc.videoDone &&
+        wc.lastPresented >= 0 && now - wc.lastPresented > 0.5;
+      if (starved !== wc.buffering) {
+        wc.buffering = starved;
+        this.onState({ type: 'buffering', buffering: starved });
+        if (starved) this.log(`[player] webcodecs buffering at t=${now.toFixed(2)} (decoder/engine behind)`);
+      }
+      if (now - this._lastTimeEmit > 0.25) {
+        this._lastTimeEmit = now;
+        this.onState({ type: 'time', currentTime: now, duration: this.duration });
+      }
+      const ended = (wc.videoDone && !wc.frames.length && wc.audioDone) ||
+        (Number.isFinite(this.duration) && now >= this.duration - 0.05 && wc.videoDone);
+      if (ended && !this._paused) {
+        this._paused = true;
+        this.onState({ type: 'ended', currentTime: now });
+        this.log('[player] webcodecs ended');
+      }
+    };
+    wc.raf = requestAnimationFrame(present);
+
+    // First-frame gate.
+    await new Promise((resolve, reject) => {
+      const deadline = setTimeout(() => {
+        clearInterval(iv);
+        reject(new Error(`WebCodecs first frame timeout (20s), frames=${wc.frames.length} lastPresented=${wc.lastPresented}`));
+      }, 20000);
+      const iv = setInterval(() => {
+        if (wc.lastPresented >= 0 || wc.frames.length) { clearTimeout(deadline); clearInterval(iv); resolve(); }
+      }, 100);
+    });
+    if (this._paused && this._audioCtx?.state === 'running' && audioOk) {
+      await this._audioCtx.suspend().catch(() => {});
+    }
+    this.log(`[player] webcodecs ready at t=${startAt} audio=${audioOk ? aInfo.codec : 'none'}`);
+  }
+
+  _teardownWebcodecs() {
+    const wc = this._wc;
+    if (!wc) return;
+    this._wc = null;
+    cancelAnimationFrame(wc.raf);
+    for (const f of wc.frames) { try { f.close(); } catch { /* ignore */ } }
+    for (const s of wc.sources) { try { s.stop(); } catch { /* ignore */ } try { s.disconnect(); } catch { /* ignore */ } }
+    try { wc.decoder?.close(); } catch { /* ignore */ }
+  }
+
+  // ---- subtitles ---------------------------------------------------------
+  _maybeExtractEmbeddedSubs(gen) {
+    const { filename = '', url = '' } = this._loadArgs ?? {};
+    const isMkv = /\.mkv($|\?)/i.test(filename || url) || /matroska|webm/i.test(this._formatName);
+    if (!isMkv) return;
+    this._extractEmbeddedSubs(this._loadGen).catch((err) => {
+      this._diag('subtitle', 'matroska-subtitles', null, err, 'embedded subtitle extraction failed');
+    });
+  }
+
+  async _extractEmbeddedSubs(gen) {
+    let SubtitleParser;
+    try {
+      // The package's ESM build imports Node builtins (zlib); its bundled
+      // browser build exposes a global instead — load via <script>.
+      if (!globalThis.MatroskaSubtitles?.SubtitleParser) {
+        await new Promise((resolve, reject) => {
+          const s = document.createElement('script');
+          s.src = URLS.matroskaSubtitles;
+          s.onload = resolve;
+          s.onerror = () => reject(new Error('matroska-subtitles bundle failed to load'));
+          document.head.appendChild(s);
+        });
+      }
+      ({ SubtitleParser } = globalThis.MatroskaSubtitles ?? {});
+      if (!SubtitleParser) throw new Error('SubtitleParser global missing after bundle load');
+    } catch (err) {
+      this._diag('subtitle', 'matroska-subtitles-import', null, err, 'CDN import failed; embedded subtitles unavailable');
+      return;
+    }
+    const parser = new SubtitleParser();
+    const fonts = [];
+    parser.on('tracks', (tracks) => {
+      for (const t of tracks) {
+        const id = `mkv-${t.number}`;
+        this._subs.set(id, {
+          kind: (t.type === 'ass' || t.type === 'ssa') ? 'ass' : 'cues',
+          cues: [], header: t.header ?? '', complete: false, fonts,
+        });
+        if (!this.tracks.subtitle.some((s) => s.id === id)) {
+          this.tracks.subtitle.push({
+            id, codec: t.type, language: t.language ?? 'und',
+            label: t.name || t.language || `Subtitle ${t.number}`,
+            channels: null, sampleRate: null, width: null, height: null, canDecode: true,
+          });
+        }
+      }
+      this.log(`[player] embedded subtitle tracks: ${JSON.stringify(tracks.map((t) => ({ n: t.number, type: t.type, lang: t.language })))}`);
+      this.onState({ type: 'tracks', tracks: this.tracks });
+      if (!tracks.length) parser.end?.();
+    });
+    parser.on('subtitle', (sub, trackNumber) => {
+      const entry = this._subs.get(`mkv-${trackNumber}`);
+      if (!entry) return;
+      entry.cues.push({
+        start: sub.time / 1000,
+        end: (sub.time + (sub.duration || 2000)) / 1000,
+        text: sub.text ?? '',
+        layer: sub.layer, style: sub.style, name: sub.name,
+        marginL: sub.marginL, marginR: sub.marginR, marginV: sub.marginV, effect: sub.effect,
+      });
+    });
+    parser.on('file', (file) => {
+      if (/\.(ttf|otf|woff2?)$/i.test(file.filename ?? '')) {
+        fonts.push(new Uint8Array(file.data));
+        this.log(`[player] embedded subtitle font ${file.filename} (${file.data?.length ?? 0}B)`);
+      }
+    });
+    parser.on('error', (err) => this._diag('subtitle', 'matroska-subtitles', null, err, 'parser error'));
+
+    // Sequential scan through the chunk engine (its sequential-fill path) or
+    // range fetches. Stops early if the parser ends (no subtitle tracks).
+    const size = await this._engineSize().catch(() => null);
+    if (!size) {
+      this._diag('subtitle', 'matroska-subtitles', null, new Error('file size unknown'), 'cannot scan for embedded subtitles');
+      return;
+    }
+    const CHUNK = 4 * 1024 * 1024;
+    let ended = false;
+    parser.on('end', () => { ended = true; });
+    for (let pos = 0; pos < size && gen === this._loadGen && !ended; pos += CHUNK) {
+      const data = await this._readRange(pos, Math.min(size, pos + CHUNK));
+      if (gen !== this._loadGen) return;
+      await new Promise((resolve) => parser.write(data, resolve));
+    }
+    parser.end?.();
+    for (const entry of this._subs.values()) entry.complete = true;
+    const total = [...this._subs.values()].reduce((n, e) => n + e.cues.length, 0);
+    this.log(`[player] embedded subtitle extraction complete: ${total} cues`);
+    // If the selected ASS track was showing as plain text, upgrade to JASSUB.
+    if (this._subtitleId && this._subs.get(this._subtitleId)?.kind === 'ass') {
+      this.setSubtitleTrack(this._subtitleId).catch(() => {});
+    }
+  }
+
+  async loadSubtitleFile(file) {
+    try {
+      const text = await file.text();
+      const name = file.name ?? 'subtitle';
+      const id = `ext-${name}`;
+      if (/\.(ass|ssa)$/i.test(name) || /\[Script Info\]/i.test(text)) {
+        this._subs.set(id, { kind: 'ass', cues: [], header: '', complete: true, assText: text, fonts: [] });
+        this.tracks.subtitle.push({
+          id, codec: 'ass', language: 'und', label: name, channels: null,
+          sampleRate: null, width: null, height: null, canDecode: true,
+        });
+      } else {
+        const cues = parseSrtVtt(text);
+        if (!cues.length) throw new Error(`no cues parsed from ${name} (expected SRT/VTT/ASS)`);
+        this._subs.set(id, { kind: 'cues', cues, complete: true, fonts: [] });
+        this.tracks.subtitle.push({
+          id, codec: /\.vtt$/i.test(name) ? 'webvtt' : 'srt', language: 'und', label: name,
+          channels: null, sampleRate: null, width: null, height: null, canDecode: true,
+        });
+        this.log(`[player] external subtitle ${name}: ${cues.length} cues`);
+      }
+      this.onState({ type: 'tracks', tracks: this.tracks });
+      await this.setSubtitleTrack(id);
+      return id;
+    } catch (err) {
+      this._diag('subtitle', 'external-file', null, err, `file=${file?.name ?? '?'}`);
+      throw err;
+    }
+  }
+
+  _assTextFor(entry) {
+    if (entry.assText) return entry.assText;
+    const header = entry.header?.includes('[Events]')
+      ? entry.header
+      : `${entry.header ?? ''}\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n`;
+    const lines = entry.cues.map((c) =>
+      `Dialogue: ${c.layer ?? 0},${assTime(c.start)},${assTime(c.end)},${c.style ?? 'Default'},${c.name ?? ''},${c.marginL ?? 0},${c.marginR ?? 0},${c.marginV ?? 0},${c.effect ?? ''},${c.text}`);
+    return header + lines.join('\n') + '\n';
+  }
+
+  async _startJassub(entry) {
+    await this._stopJassub();
+    let JASSUB;
+    try {
+      JASSUB = (await import(/* @vite-ignore */ URLS.jassub)).default;
+    } catch (err) {
+      this._diag('subtitle', 'jassub-import', 'ass', err, 'libass WASM renderer failed to load; plain-text overlay instead');
+      return false;
+    }
+    // Vendored same-origin worker (bare specifiers rewritten to relative).
+    const workerUrl = `${VENDOR}jassub/worker/worker.js`;
+    // Fresh canvas each time: JASSUB transferControlToOffscreen() consumes it.
+    let canvas = this.subtitleCanvas;
+    if (!canvas || canvas.dataset?.jassubUsed) {
+      canvas = document.createElement('canvas');
+      if (this.subtitleCanvas) {
+        canvas.className = this.subtitleCanvas.className;
+        canvas.style.cssText = this.subtitleCanvas.style.cssText;
+        this.subtitleCanvas.replaceWith(canvas);
+      } else {
+        (this.canvas ?? this.video)?.parentElement?.appendChild(canvas);
+      }
+      this.subtitleCanvas = canvas;
+    }
+    canvas.dataset.jassubUsed = '1';
+    canvas.style.display = '';
+    const opts = {
+      canvas,
+      subContent: this._assTextFor(entry),
+      workerUrl,
+      wasmUrl: `${VENDOR}jassub/wasm/jassub-worker.wasm`,
+      modernWasmUrl: `${VENDOR}jassub/wasm/jassub-worker-modern.wasm`,
+      wasmWorkerUrl: `${VENDOR}jassub/wasm/jassub-worker.js`,
+      modernWasmWorkerUrl: `${VENDOR}jassub/wasm/jassub-worker-modern.js`,
+      fonts: entry.fonts ?? [],
+      queryFonts: false,
+    };
+    if (this.mode !== 'webcodecs' && this.video) opts.video = this.video;
+    try {
+      this._jassub = new JASSUB(opts);
+      this._jassubCanvas = canvas;
+      await this._jassub.ready;
+      this.log('[player] JASSUB (libass WASM) rendering ASS subtitles');
+      return true;
+    } catch (err) {
+      this._diag('subtitle', 'jassub', 'ass', err, 'ASS render failed; plain-text overlay instead');
+      await this._stopJassub();
+      return false;
+    }
+  }
+
+  async _stopJassub() {
+    if (this._jassub) {
+      try { await this._jassub.destroy(); } catch { /* ignore */ }
+      this._jassub = null;
+    }
+    if (this._jassubCanvas) this._jassubCanvas.style.display = 'none';
+  }
+
+  async setSubtitleTrack(id) {
+    this._subtitleId = id ?? null;
+    this._hideOverlay();
+    if (id == null) { await this._stopJassub(); this.log('[player] subtitles off'); return; }
+    // HLS-native subtitle selection.
+    if (this.mode === 'hls' && this._hls && typeof id === 'number') {
+      this._hls.subtitleTrack = id;
+      this._hls.subtitleDisplay = true;
+      return;
+    }
+    const entry = this._subs.get(id);
+    if (!entry) {
+      this._diag('subtitle', 'select', null, new Error(`unknown subtitle track ${id}`), 'extraction may still be running');
+      return;
+    }
+    if (entry.kind === 'ass' && entry.complete) {
+      const ok = await this._startJassub(entry);
+      if (ok) return;
+      // fall through to plain-text cues if we have them
+      if (!entry.cues.length) return;
+    } else if (entry.kind === 'ass') {
+      this.log('[player] ASS track still extracting; plain-text overlay until complete, then JASSUB');
+    }
+    await this._stopJassub();
+    this._ensureOverlay();
+  }
+
+  _ensureOverlay() {
+    if (this._subOverlay?.isConnected) return this._subOverlay;
+    const anchor = this.mode === 'webcodecs' ? this.canvas : this.video;
+    const parent = anchor?.parentElement;
+    if (!parent || typeof document === 'undefined') return null;
+    const div = document.createElement('div');
+    div.className = 'linkstream-subtitle-overlay';
+    div.style.cssText = 'position:absolute;left:0;right:0;bottom:6%;text-align:center;' +
+      'pointer-events:none;color:#fff;font:600 clamp(14px,2.6vw,26px)/1.35 system-ui,sans-serif;' +
+      'text-shadow:0 1px 3px #000,0 0 8px #000;white-space:pre-line;padding:0 5%;z-index:5';
+    if (getComputedStyle(parent).position === 'static') parent.style.position = 'relative';
+    parent.appendChild(div);
+    this._subOverlay = div;
+    return div;
+  }
+
+  _hideOverlay() { if (this._subOverlay) this._subOverlay.textContent = ''; }
+
+  _startSubtitleLoop() {
+    if (this._subTimer) return;
+    this._subTimer = setInterval(() => {
+      const t = this.currentTime;
+      // Canvas (webcodecs) mode: JASSUB has no <video> to follow.
+      if (this._jassub && this.mode === 'webcodecs') {
+        this._jassub.manualRender({
+          expectedDisplayTime: performance.now(),
+          width: this.canvas?.width ?? 1280,
+          height: this.canvas?.height ?? 720,
+          mediaTime: t,
+        }).catch(() => {});
+      }
+      if (this._subtitleId == null || this._jassub) return;
+      const entry = this._subs.get(this._subtitleId);
+      if (!entry?.cues?.length) return;
+      const cue = entry.cues.find((c) => t >= c.start && t < c.end);
+      const overlay = this._ensureOverlay();
+      const text = cue ? cue.text.replace(/\\N/g, '\n').replace(/\{\\[^}]*\}/g, '') : '';
+      if (overlay && overlay.textContent !== text) overlay.textContent = text;
+    }, 200);
+  }
+
+  // ---- transport ---------------------------------------------------------
+  async play() {
+    this._paused = false;
+    if (this.mode === 'webcodecs') {
+      this._ensureAudioCtx();
+      if (this._wc && !this._wc.audioOk) {
+        this._wc.wallStart = performance.now();
+      }
+      await this._audioCtx?.resume().catch((e) =>
+        this._diag('decode', 'audiocontext-resume', null, e, 'autoplay policy may need a user gesture'));
+      return;
+    }
+    try { await this.video?.play(); }
+    catch (err) {
+      this._paused = true;
+      this._diag('decode', `${this.mode}-play`, this.tracks.video[0]?.codec ?? null, err,
+        'play() rejected (autoplay policy or no playable source)');
+      throw err;
+    }
+  }
+
+  async pause() {
+    if (this.mode === 'webcodecs') {
+      if (this._wc && !this._wc.audioOk) this._wc.frozenAt = this._wcClock();
+      this._paused = true;
+      await this._audioCtx?.suspend().catch(() => {});
+      return;
+    }
+    this._paused = true;
+    this.video?.pause();
+  }
+
+  async seek(seconds) {
+    const t = clamp(Number(seconds) || 0, 0, Number.isFinite(this.duration) ? this.duration : Infinity);
+    this.log(`[player] seek -> ${t.toFixed(2)} (mode=${this.mode})`);
+    const wasPaused = this.paused;
+    if (this.mode === 'webcodecs') {
+      const gen = ++this._gen;
+      this._teardownWebcodecs();
+      try { await this._webcodecsStart(t, gen); }
+      catch (err) {
+        this._diag('webcodecs', 'seek', this.tracks.video[0]?.codec ?? null, err, `seek to ${t} failed`);
+        throw err;
+      }
+      if (!wasPaused) await this.play();
+      return;
+    }
+    if (this.mode === 'mse-remux') {
+      const local = t - (this._mse?.offset ?? 0);
+      const b = this.video.buffered;
+      let buffered = false;
+      for (let i = 0; i < (b?.length ?? 0); i++) {
+        if (local >= b.start(i) && local <= b.end(i)) buffered = true;
+      }
+      if (buffered) { this.video.currentTime = local; return; }
+      this.log('[player] MSE seek outside buffered range; restarting remux at target');
+      const gen = ++this._gen;
+      this._teardownMse();
+      await this._buildInput(); await this._probeTracks();
+      await this._mseStart(t, gen);
+      if (!wasPaused) await this.play();
+      return;
+    }
+    if (this.video) this.video.currentTime = t;
+  }
+
+  async setRate(rate) {
+    this._rate = clamp(Number(rate) || 1, 0.25, 4);
+    this.log(`[player] rate=${this._rate}`);
+    if (this.mode === 'webcodecs') {
+      // Best effort: restart the session at the current time with the new
+      // rate (audio playbackRate + clock scaling). Pitch shifts with rate;
+      // no time-stretch in this path.
+      const t = this.currentTime;
+      const wasPaused = this.paused;
+      const gen = ++this._gen;
+      this._teardownWebcodecs();
+      await this._webcodecsStart(t, gen);
+      if (!wasPaused) await this.play();
+      return;
+    }
+    if (this.video) this.video.playbackRate = this._rate;
+  }
+
+  setVolume(volume, muted = this._muted) {
+    this._volume = clamp(Number(volume) || 0, 0, 1);
+    this._muted = !!muted;
+    if (this._gain) this._gain.gain.value = this._muted ? 0 : this._volume;
+    if (this.video) { this.video.volume = this._volume; this.video.muted = this._muted; }
+  }
+
+  async setAudioTrack(id) {
+    this.log(`[player] audio track -> ${id} (mode=${this.mode})`);
+    this._audioId = id;
+    const aInfo = this.tracks.audio.find((t) => t.id === id);
+    if (aInfo && aInfo.canDecode === false && this.mode !== 'hls') {
+      this._audioError(aInfo.codec, new Error(`selected audio codec ${aInfo.codec} is not decodable`),
+        'keeping current playback; switch back or pick another track');
+    }
+    if (this.mode === 'hls' && this._hls) { this._hls.audioTrack = id; return; }
+    if (this.mode === 'webcodecs') {
+      const t = this.currentTime;
+      const wasPaused = this.paused;
+      const gen = ++this._gen;
+      this._teardownWebcodecs();
+      await this._webcodecsStart(t, gen);
+      if (!wasPaused) await this.play();
+      return;
+    }
+    if (this.mode === 'mse-remux') {
+      const t = this.currentTime;
+      const wasPaused = this.paused;
+      const gen = ++this._gen;
+      this._teardownMse();
+      await this._buildInput(); await this._probeTracks();
+      // _probeTracks may reset selection if id vanished; restore ours.
+      this._audioId = id;
+      const elig = await this._mseEligibility(this.tracks.video[0],
+        this.tracks.audio.find((x) => x.id === id));
+      if (elig !== null) {
+        this._diag('mse', 'audio-switch', aInfo?.codec ?? null, new Error(elig),
+          'new audio track cannot go through MSE; switching to WebCodecs');
+        await this._webcodecsStart(t, gen);
+        this._setMode('webcodecs', 'audio track switch left MSE');
+      } else {
+        await this._mseStart(t, gen);
+      }
+      if (!wasPaused) await this.play();
+      return;
+    }
+    this._diag('decode', 'audio-switch', aInfo?.codec ?? null,
+      new Error(`audio switching not possible in ${this.mode} mode`),
+      'direct playback exposes only the default audio track');
+  }
+
+  _teardownSession() {
+    this._gen++;
+    this._hls?.destroy?.();
+    this._hls = null;
+    this._teardownMse();
+    this._teardownWebcodecs();
+    this._stopJassub().catch(() => {});
+    this._hideOverlay();
+    if (this.video) {
+      try { this.video.pause(); } catch { /* ignore */ }
+      this.video.removeAttribute?.('src');
+      this.video.load?.();
+    }
+    this.mode = null;
+  }
+
+  destroy() {
+    this._teardownSession();
+    if (this._subTimer) { clearInterval(this._subTimer); this._subTimer = null; }
+    this._subOverlay?.remove?.();
+    this._input?.dispose?.();
+    this._input = null;
+    this.video?.removeEventListener?.('error', this._onVideoError);
+    this._audioCtx?.close?.().catch(() => {});
+    this._audioCtx = null;
+    this.log('[player] destroyed');
+  }
+}
+
+export default WasmPlayer;

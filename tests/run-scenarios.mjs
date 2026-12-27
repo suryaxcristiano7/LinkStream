@@ -1,0 +1,45 @@
+// Full headless scenario suite: starts the test server, runs every fixture
+// scenario in headless Chrome (phone viewport), asserts playback/diagnosis
+// expectations AND zero console errors / page exceptions.
+// Usage: CHROME_BIN=<chrome> node tests/run-scenarios.mjs
+import { spawn, execFile } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const server = spawn('node', ['tests/server.mjs', '8931'], { cwd: root, stdio: 'ignore' });
+await new Promise(r => setTimeout(r, 1200));
+
+const scenarios = [
+  { name: 'mp4', eval: 'ls-eval-mp4.js', expect: s => s.percent === '100.0%' && s.videoTime > 1 },
+  { name: 'jw', eval: 'ls-eval-jw.js', expect: s => s.percent === '100.0%' && /mse-remux/.test(s.chips) },
+  { name: 'base64', eval: 'ls-eval-base64.js', expect: s => s.percent === '100.0%' && s.videoTime > 1 },
+  { name: 'form', eval: 'ls-eval-form.js', expect: s => s.percent === '100.0%' && s.videoTime > 1 },
+  { name: 'captcha', eval: 'ls-eval-captcha.js', expect: s => /CAPTCHA wall/.test(s.diagnosis) },
+  { name: 'hevc', eval: 'ls-eval-hevc.js', expect: s => s.percent === '100.0%' && /HEVC Main10/.test(s.diagnosis) },
+  { name: 'subs', eval: 'ls-eval-subs.js', expect: (s, r) => /JASSUB \(libass WASM\) rendering/.test(r.logTail) },
+  { name: 'interact', eval: 'ls-eval-interact.js', expect: (s, r) => r.t3 > 6 && r.percent === '100.0%' },
+];
+
+let failures = 0;
+for (const sc of scenarios) {
+  fs.rmSync('/tmp/linkstream-chrome-profile', { recursive: true, force: true });
+  const out = await new Promise(resolve => {
+    execFile('node', ['tests/e2e.mjs', 'http://127.0.0.1:8931/', `tests/e2e-evals/${sc.eval}`, `tests/shot-${sc.name}.png`, '2500'],
+      { cwd: root, env: process.env, timeout: 120000 },
+      (err, stdout) => resolve(stdout || String(err)));
+  });
+  let parsed;
+  try { parsed = JSON.parse(out); } catch { console.log(`FAIL ${sc.name}: unparseable e2e output`); failures++; continue; }
+  const consoleErrors = (parsed.consoleLogs || []).filter(l => /^(error|EXCEPTION)/i.test(l));
+  const snap = parsed.result?.snap || parsed.result || {};
+  const okExpect = (() => { try { return !!sc.expect(snap, parsed.result || {}); } catch { return false; } })();
+  const ok = okExpect && !parsed.evalError && consoleErrors.length === 0;
+  console.log(`${ok ? 'PASS' : 'FAIL'} ${sc.name} expect=${okExpect} evalError=${parsed.evalError || 'none'} consoleErrors=${consoleErrors.length}` +
+    (consoleErrors.length ? ' :: ' + consoleErrors.join(' | ') : ''));
+  if (!ok) failures++;
+}
+server.kill('SIGKILL');
+console.log(failures ? `${failures} scenario(s) FAILED` : `ALL ${scenarios.length} scenarios PASS, zero console errors`);
+process.exit(failures ? 1 : 0);

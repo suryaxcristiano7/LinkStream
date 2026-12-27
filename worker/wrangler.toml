@@ -1,0 +1,9 @@
+name = "linkstream-proxy"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+# No [vars] secrets here. LINKSTREAM_TOKEN is a Worker secret, set with:
+#   wrangler secret put LINKSTREAM_TOKEN
+# The Worker refuses every protected route (HTTP 500) until it is set, so it
+# can never run as an open proxy.

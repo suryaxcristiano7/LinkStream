@@ -1,0 +1,5 @@
+tests/media/
+tests/shot-*.png
+.wrangler/
+.dev.vars
+node_modules/

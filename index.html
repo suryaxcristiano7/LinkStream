@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<meta name="description" content="LinkStream — paste a movie download link, stream it while it downloads in parallel chunks.">
+<title>LinkStream</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' rx='112' fill='%23000'/%3E%3Cpath d='M196 150v212l176-106z' fill='%2310d98a'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="styles.css">
+<script type="importmap">
+{"imports":{"mediabunny":"./vendor/mediabunny.min.mjs"}}
+</script>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="brand-mark" aria-hidden="true"></span>Link<span class="brand-accent">Stream</span></div>
+  <button id="settingsBtn" class="icon-btn" type="button" aria-label="Settings" aria-haspopup="dialog">
+    <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09A1.7 1.7 0 0 0 9 19.4a1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 9 4.6a1.7 1.7 0 0 0 1-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.51 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.7 1.7 0 0 0 19.4 9c.24.6.86 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"/></svg>
+  </button>
+</header>
+
+<main>
+  <!-- Link entry -->
+  <section class="panel link-panel" aria-label="Open a link">
+    <label class="field-label" for="linkInput">Movie download link</label>
+    <div class="link-row">
+      <input id="linkInput" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false"
+             placeholder="Paste a direct / hoster link…">
+      <button id="pasteBtn" class="btn btn-ghost" type="button">Paste</button>
+      <button id="streamBtn" class="btn btn-primary" type="button">Stream</button>
+    </div>
+    <div id="waitBar" class="wait-bar" hidden>
+      <span id="waitText">Host asks to wait…</span>
+      <button id="waitCancelBtn" class="btn btn-ghost btn-small" type="button">Cancel</button>
+    </div>
+    <p id="nowPlaying" class="now-playing" hidden></p>
+    <div id="trackChips" class="chips" aria-label="Track information"></div>
+  </section>
+
+  <!-- Diagnosis / failure card -->
+  <section id="diagnosisCard" class="panel diagnosis" hidden aria-live="polite">
+    <h2 id="diagnosisTitle">Something failed</h2>
+    <p id="diagnosisReason" class="diagnosis-reason"></p>
+    <p id="diagnosisEvidence" class="diagnosis-evidence"></p>
+    <p id="diagnosisAction" class="diagnosis-action"></p>
+    <ul id="diagnosisOthers" class="diagnosis-others"></ul>
+    <div class="diagnosis-buttons">
+      <button id="reresolveBtn" class="btn btn-primary" type="button" hidden>Re-resolve link &amp; resume</button>
+      <a id="vlcBtn" class="btn btn-ghost" href="#" hidden>Open in VLC</a>
+      <a id="mxBtn" class="btn btn-ghost" href="#" hidden>Open in MX Player</a>
+      <button id="diagnosisDismiss" class="btn btn-ghost" type="button">Dismiss</button>
+    </div>
+  </section>
+
+  <!-- Player -->
+  <section class="panel player-panel" aria-label="Player">
+    <div id="stage" class="stage">
+      <video id="videoEl" playsinline preload="metadata"></video>
+      <canvas id="videoCanvas"></canvas>
+      <canvas id="subtitleCanvas"></canvas>
+      <div id="tapLeft" class="tap-zone tap-left" aria-hidden="true"><span id="tapLeftLabel">−10s</span></div>
+      <div id="tapRight" class="tap-zone tap-right" aria-hidden="true"><span id="tapRightLabel">+10s</span></div>
+      <button id="bigPlay" class="big-play" type="button" aria-label="Play">
+        <svg viewBox="0 0 24 24" width="34" height="34" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+      </button>
+      <div id="stageStatus" class="stage-status" hidden></div>
+
+      <div class="controls">
+        <div class="seek-wrap">
+          <div id="seekTrack" class="seek-track">
+            <div id="seekDownloaded"></div>
+            <div id="seekPlayed"></div>
+          </div>
+          <input id="seekBar" type="range" min="0" max="1000" value="0" step="1" aria-label="Seek">
+        </div>
+        <div class="controls-row">
+          <button id="playBtn" class="icon-btn" type="button" aria-label="Play or pause">
+            <svg id="playIcon" viewBox="0 0 24 24" width="24" height="24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+            <svg id="pauseIcon" viewBox="0 0 24 24" width="24" height="24" fill="currentColor" hidden><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>
+          </button>
+          <span id="timeLabel" class="time-label">0:00 / 0:00</span>
+          <span class="controls-spacer"></span>
+          <div class="menu-anchor">
+            <button id="speedBtn" class="ctl-btn" type="button" aria-haspopup="menu">1×</button>
+            <div id="speedMenu" class="menu" role="menu" hidden></div>
+          </div>
+          <div class="menu-anchor">
+            <button id="audioBtn" class="ctl-btn" type="button" aria-haspopup="menu">Audio</button>
+            <div id="audioMenu" class="menu" role="menu" hidden></div>
+          </div>
+          <div class="menu-anchor">
+            <button id="subsBtn" class="ctl-btn" type="button" aria-haspopup="menu">Subs</button>
+            <div id="subsMenu" class="menu" role="menu" hidden></div>
+          </div>
+          <button id="pipBtn" class="icon-btn" type="button" aria-label="Picture in picture">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12" y="12" width="7" height="5" rx="1" fill="currentColor" stroke="none"/></svg>
+          </button>
+          <button id="fsBtn" class="icon-btn" type="button" aria-label="Fullscreen">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>
+          </button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Chunk download -->
+  <section class="panel chunk-panel" aria-label="Download progress">
+    <div class="chunk-head">
+      <h2>Download</h2>
+      <span id="chunkPercent" class="chunk-percent">—</span>
+    </div>
+    <canvas id="chunkGrid" width="600" height="48" aria-hidden="true"></canvas>
+    <div class="chunk-stats">
+      <span id="chunkBytes">No file yet</span>
+      <span id="chunkSpeed"></span>
+      <span id="chunkEta"></span>
+      <span id="chunkStorage"></span>
+    </div>
+    <div class="chunk-buttons">
+      <button id="pauseDlBtn" class="btn btn-ghost" type="button" disabled>Pause download</button>
+      <button id="saveBtn" class="btn btn-primary" type="button" disabled>Save file</button>
+      <button id="clearBtn" class="btn btn-ghost btn-danger" type="button" disabled>Clear cache</button>
+    </div>
+  </section>
+
+  <!-- Log -->
+  <section class="panel log-panel" aria-label="Log">
+    <div class="log-head">
+      <button id="logToggle" class="log-toggle" type="button" aria-expanded="false">
+        <span>Log</span><span id="logChevron" aria-hidden="true">▸</span>
+      </button>
+      <span class="controls-spacer"></span>
+      <button id="copyLogBtn" class="btn btn-ghost btn-small" type="button">Copy log</button>
+      <button id="downloadLogBtn" class="btn btn-ghost btn-small" type="button">Download .txt</button>
+    </div>
+    <div id="logBody" class="log-body" hidden>
+      <pre id="logPre"></pre>
+    </div>
+  </section>
+
+  <!-- Capabilities -->
+  <section class="panel cap-panel" aria-label="Device capabilities">
+    <div class="chunk-head">
+      <h2>Device capabilities</h2>
+      <button id="capBtn" class="btn btn-ghost btn-small" type="button">Re-check</button>
+    </div>
+    <div id="capList" class="cap-list"><p class="muted">Checking…</p></div>
+  </section>
+</main>
+
+<!-- Settings sheet -->
+<div id="settingsOverlay" class="overlay" hidden>
+  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+    <div class="chunk-head">
+      <h2 id="settingsTitle">Settings</h2>
+      <button id="settingsClose" class="icon-btn" type="button" aria-label="Close settings">✕</button>
+    </div>
+    <label class="field-label" for="proxyBaseInput">Proxy base URL (Cloudflare Worker)</label>
+    <input id="proxyBaseInput" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false"
+           placeholder="https://linkstream-proxy.example.workers.dev">
+    <label class="field-label" for="proxyTokenInput">Proxy token</label>
+    <input id="proxyTokenInput" type="password" autocomplete="off" placeholder="Shared secret for the proxy">
+    <label class="field-label" for="concurrencyInput">Parallel chunks: <span id="concurrencyVal">6</span></label>
+    <input id="concurrencyInput" type="range" min="2" max="8" step="1" value="6">
+    <label class="field-label" for="chunkSizeSelect">Chunk size</label>
+    <select id="chunkSizeSelect">
+      <option value="1048576">1 MiB</option>
+      <option value="2097152" selected>2 MiB</option>
+      <option value="4194304">4 MiB</option>
+      <option value="8388608">8 MiB</option>
+    </select>
+    <p id="storageInfo" class="muted">Storage: —</p>
+    <p class="muted small">Settings are saved on this device only. The token is sent only to your proxy.</p>
+  </div>
+</div>
+
+<script type="module" src="js/app.js"></script>
+</body>
+</html>
